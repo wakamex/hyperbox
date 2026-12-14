@@ -1,2 +1,7 @@
 /target
 /.aop
+/python/target
+/python/.venv
+__pycache__/
+*.pyc
+*.so

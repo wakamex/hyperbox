@@ -1,0 +1,270 @@
+"""Unit tests for hyperbox Python bindings."""
+
+from __future__ import annotations
+
+import pickle
+import unittest
+
+import numpy as np
+
+from hyperbox import HyperboxClassifier, HyperboxRegressor
+
+try:
+    import sklearn  # noqa: F401
+    from sklearn.base import clone
+    from sklearn.model_selection import cross_val_score
+    from sklearn.pipeline import Pipeline
+    from sklearn.preprocessing import StandardScaler
+
+    HAS_SKLEARN = True
+except ImportError:
+    HAS_SKLEARN = False
+
+try:
+    import pandas as pd
+
+    HAS_PANDAS = True
+except ImportError:
+    HAS_PANDAS = False
+
+try:
+    import polars as pl
+
+    HAS_POLARS = True
+except ImportError:
+    HAS_POLARS = False
+
+
+def _make_reg_data(n: int = 80, seed: int = 0) -> tuple[np.ndarray, np.ndarray]:
+    rng = np.random.default_rng(seed)
+    X = rng.normal(size=(n, 4))
+    y = 2.0 * X[:, 0] - 1.5 * X[:, 1] + 0.5 * X[:, 2] + rng.normal(scale=0.1, size=n)
+    return X, y
+
+
+def _make_binary_data(n: int = 90, seed: int = 1) -> tuple[np.ndarray, np.ndarray]:
+    rng = np.random.default_rng(seed)
+    X = rng.normal(size=(n, 4))
+    y = ((X[:, 0] + 0.8 * X[:, 1]) > 0.0).astype(int)
+    return X, y
+
+
+def _make_multiclass_data(n: int = 120, seed: int = 2) -> tuple[np.ndarray, np.ndarray]:
+    rng = np.random.default_rng(seed)
+    X = rng.normal(size=(n, 4))
+    score = X[:, 0] + 0.5 * X[:, 1]
+    y = np.where(score < -0.5, 0, np.where(score < 0.5, 1, 2))
+    return X, y
+
+
+class TestHyperbox(unittest.TestCase):
+    def test_regression_basic_pickle_json_summary_n_jobs(self) -> None:
+        X, y = _make_reg_data()
+        X_nan = X.copy()
+        X_nan[0, 0] = np.nan
+        X_nan[5, 2] = np.nan
+
+        reg = HyperboxRegressor(mode="fast", n_folds=3, random_state=7, n_jobs=2)
+        reg.fit(X_nan, y)
+
+        self.assertEqual(reg.n_features_in_, 4)
+        self.assertEqual(reg.oof_.shape, (len(y),))
+        self.assertEqual(reg.oof_covered_.shape, (len(y),))
+        self.assertTrue(np.all(reg.oof_covered_))
+        self.assertIsInstance(reg.oof_error_, float)
+
+        preds = reg.predict(X_nan, n_jobs=2)
+        self.assertEqual(preds.shape, (len(y),))
+        self.assertTrue(np.all(np.isfinite(preds)))
+
+        # Fortran-order array path
+        preds_f = reg.predict(np.asfortranarray(X_nan))
+        np.testing.assert_allclose(preds, preds_f, rtol=1e-12, atol=1e-12)
+
+        # Pickle roundtrip
+        reg_pkl = pickle.loads(pickle.dumps(reg))
+        np.testing.assert_allclose(preds, reg_pkl.predict(X_nan), rtol=1e-9, atol=1e-9)
+
+        # JSON roundtrip
+        reg_json = HyperboxRegressor.from_json(reg.to_json())
+        np.testing.assert_allclose(preds, reg_json.predict(X_nan), rtol=1e-9, atol=1e-9)
+
+        # Summary
+        summary = reg.fit_summary()
+        self.assertIsInstance(summary, dict)
+        self.assertEqual(summary["task"], "regression")
+        self.assertEqual(summary["n_features"], 4)
+
+    def test_binary_nonstandard_labels(self) -> None:
+        X, y01 = _make_binary_data()
+        for labels in (np.where(y01 == 0, -1, 1), np.where(y01 == 0, 1, 2)):
+            clf = HyperboxClassifier(mode="fast", n_folds=3, random_state=3)
+            clf.fit(X, labels)
+            proba = clf.predict_proba(X)
+            self.assertEqual(proba.shape, (len(X), 2))
+            np.testing.assert_allclose(proba.sum(axis=1), 1.0, atol=1e-6)
+            preds = clf.predict(X)
+            self.assertTrue(set(preds.tolist()).issubset(set(labels.tolist())))
+
+    def test_multiclass_string_labels_and_oof_shape(self) -> None:
+        X, y_int = _make_multiclass_data()
+        label_names = np.array(["cat", "dog", "fox"])[y_int]
+
+        clf = HyperboxClassifier(mode="fast", n_folds=3, random_state=11)
+        clf.fit(X, label_names)
+
+        self.assertEqual(list(clf.classes_), ["cat", "dog", "fox"])
+        self.assertEqual(clf.oof_.shape, (len(X), 3))
+
+        proba = clf.predict_proba(X)
+        self.assertEqual(proba.shape, (len(X), 3))
+        np.testing.assert_allclose(proba.sum(axis=1), 1.0, atol=1e-6)
+
+        preds = clf.predict(X)
+        self.assertEqual(preds.shape, (len(X),))
+        self.assertTrue(set(preds.tolist()).issubset({"cat", "dog", "fox"}))
+
+        clf_pkl = pickle.loads(pickle.dumps(clf))
+        np.testing.assert_allclose(proba, clf_pkl.predict_proba(X), rtol=1e-12, atol=1e-12)
+
+        clf_json = HyperboxClassifier.from_json(clf.to_json())
+        np.testing.assert_allclose(proba, clf_json.predict_proba(X), rtol=1e-9, atol=1e-9)
+        self.assertEqual(list(clf_json.classes_), ["cat", "dog", "fox"])
+
+    def test_bool_and_categorical_features_unseen_and_inf(self) -> None:
+        rng = np.random.default_rng(5)
+        n = 80
+        num = rng.normal(size=n)
+        num[0] = np.nan
+        cat_num = rng.integers(0, 4, size=n).astype(float)
+        cat_num[1] = np.inf
+        cat_num[2] = -np.inf
+        cat_num[3] = np.nan
+        y = np.where(np.isnan(num), 0.0, num) + (cat_num == 1.0).astype(float) + rng.normal(scale=0.1, size=n)
+
+        X = np.column_stack([num, cat_num])
+        reg = HyperboxRegressor(mode="fast", n_folds=3, cat_features=[1], random_state=5)
+        reg.fit(X, y)
+        self.assertEqual(reg.is_cat_.tolist(), [False, True])
+
+        # Unseen category + inf at predict time must not crash
+        X_test = np.array([[0.5, 999.0], [np.nan, np.inf], [-0.2, 1.0]])
+        preds = reg.predict(X_test)
+        self.assertEqual(preds.shape, (3,))
+        self.assertTrue(np.all(np.isfinite(preds)))
+
+        # Bool array must be numeric (is_cat == False)
+        X_bool = rng.integers(0, 2, size=(n, 3)).astype(bool)
+        y_bool = X_bool[:, 0].astype(float) + rng.normal(scale=0.1, size=n)
+        reg_b = HyperboxRegressor(mode="fast", n_folds=3)
+        reg_b.fit(X_bool, y_bool)
+        self.assertEqual(reg_b.is_cat_.tolist(), [False, False, False])
+
+    def test_groups_sample_weight_and_folds_generator(self) -> None:
+        X, y = _make_reg_data(n=60, seed=9)
+        groups = [f"grp_{i % 6}" for i in range(60)]
+        sw = np.linspace(0.5, 2.0, 60)
+
+        reg_g = HyperboxRegressor(mode="fast", n_folds=3)
+        reg_g.fit(X, y, groups=groups, sample_weight=sw)
+        self.assertEqual(reg_g.predict(X).shape, (60,))
+
+        # Custom folds generator leaving out rows 0..4 from validation
+        def gen_folds():
+            yield list(range(0, 40)), list(range(40, 60))
+            yield list(range(20, 60)), list(range(5, 20))
+
+        reg_f = HyperboxRegressor(mode="fast")
+        reg_f.fit(X, y, folds=gen_folds())
+        expected_covered = np.zeros(60, dtype=bool)
+        expected_covered[5:20] = True
+        expected_covered[40:60] = True
+        np.testing.assert_array_equal(reg_f.oof_covered_, expected_covered)
+        np.testing.assert_array_equal(reg_f.oof_[~expected_covered], 0.0)
+
+    @unittest.skipUnless(HAS_PANDAS, "pandas not installed")
+    def test_pandas_dataframe_reordering_cat_and_bool(self) -> None:
+        rng = np.random.default_rng(12)
+        n = 80
+        df = pd.DataFrame(
+            {
+                "num": rng.normal(size=n),
+                "flag": pd.Series(rng.integers(0, 2, size=n).astype(bool), dtype="boolean"),
+                "color": pd.Series(
+                    rng.choice(["red", "blue", "green", None], size=n), dtype="object"
+                ),
+                "cat_code": pd.Series(
+                    rng.choice(["a", "b", "c"], size=n), dtype="category"
+                ),
+            }
+        )
+        y = df["num"].to_numpy() + rng.normal(scale=0.1, size=n)
+
+        reg = HyperboxRegressor(mode="fast", n_folds=3, random_state=12)
+        reg.fit(df, y)
+        self.assertEqual(reg.is_cat_.tolist(), [False, False, True, True])
+        self.assertEqual(list(reg.feature_names_in_), ["num", "flag", "color", "cat_code"])
+
+        preds = reg.predict(df)
+        # Reorder columns + introduce unseen categories
+        df_reordered = df[["cat_code", "color", "num", "flag"]].copy()
+        preds_reordered = reg.predict(df_reordered)
+        np.testing.assert_allclose(preds, preds_reordered, rtol=1e-12, atol=1e-12)
+
+        df_unseen = df.iloc[:3].copy()
+        df_unseen["color"] = ["purple", "red", None]
+        df_unseen["cat_code"] = pd.Series(["z", "a", None], dtype="category")
+        preds_unseen = reg.predict(df_unseen)
+        self.assertTrue(np.all(np.isfinite(preds_unseen)))
+
+    @unittest.skipUnless(HAS_POLARS, "polars not installed")
+    def test_polars_dataframe_reordering_cat_and_bool(self) -> None:
+        rng = np.random.default_rng(13)
+        n = 80
+        df = pl.DataFrame(
+            {
+                "num": rng.normal(size=n),
+                "flag": rng.integers(0, 2, size=n).astype(bool).tolist(),
+                "city": pl.Series(
+                    rng.choice(["ny", "sf", "la", None], size=n).tolist(),
+                    dtype=pl.Categorical,
+                ),
+            }
+        )
+        y = df["num"].to_numpy() + rng.normal(scale=0.1, size=n)
+
+        reg = HyperboxRegressor(mode="fast", n_folds=3, random_state=13)
+        reg.fit(df, y)
+        self.assertEqual(reg.is_cat_.tolist(), [False, False, True])
+
+        preds = reg.predict(df)
+        df_reordered = df.select(["city", "num", "flag"])
+        np.testing.assert_allclose(preds, reg.predict(df_reordered), rtol=1e-12, atol=1e-12)
+
+        # Unseen category in fresh polars Series (different physical u32 codes)
+        df_fresh = pl.DataFrame(
+            {
+                "num": [0.1, -0.2],
+                "flag": [True, False],
+                "city": pl.Series(["la", "tokyo"], dtype=pl.Categorical),
+            }
+        )
+        preds_fresh = reg.predict(df_fresh)
+        self.assertEqual(preds_fresh.shape, (2,))
+        self.assertTrue(np.all(np.isfinite(preds_fresh)))
+
+    @unittest.skipUnless(HAS_SKLEARN, "scikit-learn not installed")
+    def test_sklearn_clone_pipeline_and_cv(self) -> None:
+        X, y = _make_reg_data(n=60, seed=14)
+        reg = HyperboxRegressor(mode="fast", n_folds=3, cat_features=None, random_state=14)
+        cloned = clone(reg)
+        self.assertIsNone(cloned.cat_features)
+
+        pipe = Pipeline([("scaler", StandardScaler()), ("model", cloned)])
+        scores = cross_val_score(pipe, X, y, cv=2)
+        self.assertEqual(len(scores), 2)
+        self.assertTrue(np.all(np.isfinite(scores)))
+
+
+if __name__ == "__main__":
+    unittest.main()

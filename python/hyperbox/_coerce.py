@@ -1,0 +1,588 @@
+"""Feature, target, and metadata coercion for hyperbox Python bindings."""
+
+from __future__ import annotations
+
+import hashlib
+from dataclasses import dataclass
+from typing import Any, Iterable, Sequence
+
+import numpy as np
+
+
+@dataclass(frozen=True)
+class CoercedSchema:
+    """Fitted column schema and categorical encoding maps."""
+
+    n_features: int
+    feature_names: tuple[str, ...] | None
+    is_cat: np.ndarray  # 1D bool array of shape (n_features,)
+    cat_maps: tuple[dict[str, float] | None, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "n_features": self.n_features,
+            "feature_names": list(self.feature_names) if self.feature_names is not None else None,
+            "is_cat": [bool(x) for x in self.is_cat.tolist()],
+            "cat_maps": [dict(m) if m is not None else None for m in self.cat_maps],
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> CoercedSchema:
+        names = data["feature_names"]
+        return cls(
+            n_features=int(data["n_features"]),
+            feature_names=tuple(names) if names is not None else None,
+            is_cat=np.asarray(data["is_cat"], dtype=bool),
+            cat_maps=tuple(
+                {str(k): float(v) for k, v in m.items()} if m is not None else None
+                for m in data["cat_maps"]
+            ),
+        )
+
+
+def _is_pandas_df(obj: Any) -> bool:
+    mod = getattr(type(obj), "__module__", "")
+    return (mod == "pandas" or mod.startswith("pandas.")) and hasattr(obj, "columns") and hasattr(obj, "iloc")
+
+
+def _is_polars_df(obj: Any) -> bool:
+    mod = getattr(type(obj), "__module__", "")
+    return (mod == "polars" or mod.startswith("polars.")) and hasattr(obj, "columns") and hasattr(obj, "get_column")
+
+
+def _is_pyarrow_table(obj: Any) -> bool:
+    mod = getattr(type(obj), "__module__", "")
+    return (mod == "pyarrow" or mod.startswith("pyarrow.")) and hasattr(obj, "column_names") and hasattr(obj, "column")
+
+
+def _resolve_cat_indices(
+    cat_features: Sequence[int | str] | np.ndarray | None,
+    n_features: int,
+    feature_names: tuple[str, ...] | None,
+) -> set[int]:
+    if cat_features is None:
+        return set()
+    if isinstance(cat_features, np.ndarray):
+        items: list[Any] = cat_features.tolist()
+    else:
+        items = list(cat_features)
+
+    name_to_idx: dict[str, int] | None = None
+    if feature_names is not None:
+        name_to_idx = {name: i for i, name in enumerate(feature_names)}
+
+    indices: set[int] = set()
+    for item in items:
+        if isinstance(item, (int, np.integer)) and not isinstance(item, bool):
+            idx = int(item)
+            if idx < 0 or idx >= n_features:
+                raise ValueError(
+                    f"cat_features index {idx} out of range for {n_features} features"
+                )
+            indices.add(idx)
+        elif isinstance(item, str):
+            if name_to_idx is None:
+                raise ValueError(
+                    f"cat_features contains column name {item!r}, but X has no column names"
+                )
+            if item not in name_to_idx:
+                raise ValueError(f"cat_features column {item!r} not found in X")
+            indices.add(name_to_idx[item])
+        else:
+            raise TypeError(
+                f"cat_features entries must be int or str, got {type(item).__name__}"
+            )
+    return indices
+
+
+def _sanitize_numeric_cat(arr: np.ndarray) -> np.ndarray:
+    """Replace non-finite floats (+/-inf, NaN) with canonical NaN in categorical numeric columns."""
+    out = np.ascontiguousarray(arr, dtype=np.float64)
+    if not np.all(np.isfinite(out)):
+        out = out.copy()
+        out[~np.isfinite(out)] = np.nan
+    return out
+
+
+def _is_missing_scalar(val: Any) -> bool:
+    if val is None:
+        return True
+    if isinstance(val, float) and np.isnan(val):
+        return True
+    if isinstance(val, (np.floating,)) and np.isnan(val):
+        return True
+    # pandas.NA / NaT
+    if type(val).__name__ in ("NAType", "NaTType"):
+        return True
+    return False
+
+
+def _encode_strings_train(values: Iterable[Any]) -> tuple[np.ndarray, dict[str, float]]:
+    cat_map: dict[str, float] = {}
+    out: list[float] = []
+    for v in values:
+        if _is_missing_scalar(v):
+            out.append(np.nan)
+        else:
+            key = str(v)
+            code = cat_map.get(key)
+            if code is None:
+                code = float(len(cat_map))
+                cat_map[key] = code
+            out.append(code)
+    return np.asarray(out, dtype=np.float64), cat_map
+
+
+def _encode_strings_predict(values: Iterable[Any], cat_map: dict[str, float]) -> np.ndarray:
+    out: list[float] = []
+    for v in values:
+        if _is_missing_scalar(v):
+            out.append(np.nan)
+        else:
+            code = cat_map.get(str(v))
+            out.append(code if code is not None else np.nan)
+    return np.asarray(out, dtype=np.float64)
+
+
+def _coerce_pandas_col_train(series: Any, explicit_cat: bool) -> tuple[np.ndarray, bool, dict[str, float] | None]:
+    import pandas as pd
+
+    dtype = series.dtype
+    if pd.api.types.is_bool_dtype(dtype):
+        arr = series.to_numpy(dtype=np.float64, na_value=np.nan)
+        return np.ascontiguousarray(arr, dtype=np.float64), False, None
+
+    if isinstance(dtype, pd.CategoricalDtype):
+        codes = series.cat.codes.to_numpy()
+        cats = [str(c) for c in series.cat.categories]
+        cat_map = {c: float(i) for i, c in enumerate(cats)}
+        out = np.where(codes >= 0, codes.astype(np.float64), np.nan)
+        return np.ascontiguousarray(out, dtype=np.float64), True, cat_map
+
+    if pd.api.types.is_string_dtype(dtype) or dtype == object:
+        arr, cat_map = _encode_strings_train(series.tolist())
+        return arr, True, cat_map
+
+    if pd.api.types.is_numeric_dtype(dtype):
+        arr = np.ascontiguousarray(
+            series.to_numpy(dtype=np.float64, na_value=np.nan), dtype=np.float64
+        )
+        if explicit_cat:
+            return _sanitize_numeric_cat(arr), True, None
+        return arr, False, None
+
+    # Fallback (e.g. datetime/other): encode string representation as categorical
+    arr, cat_map = _encode_strings_train(series.tolist())
+    return arr, True, cat_map
+
+
+def _coerce_pandas_col_predict(
+    series: Any, is_cat: bool, cat_map: dict[str, float] | None
+) -> np.ndarray:
+    import pandas as pd
+
+    dtype = series.dtype
+    if cat_map is not None:
+        if isinstance(dtype, pd.CategoricalDtype):
+            codes = series.cat.codes.to_numpy()
+            lookup = np.array(
+                [cat_map.get(str(c), np.nan) for c in series.cat.categories],
+                dtype=np.float64,
+            )
+            out = np.where(codes >= 0, lookup[np.maximum(codes, 0)], np.nan)
+            return np.ascontiguousarray(out, dtype=np.float64)
+        return _encode_strings_predict(series.tolist(), cat_map)
+
+    if pd.api.types.is_bool_dtype(dtype) or pd.api.types.is_numeric_dtype(dtype):
+        arr = np.ascontiguousarray(
+            series.to_numpy(dtype=np.float64, na_value=np.nan), dtype=np.float64
+        )
+        return _sanitize_numeric_cat(arr) if is_cat else arr
+
+    raise ValueError(
+        f"Expected numeric column at predict time, got pandas dtype {dtype!r}"
+    )
+
+
+def _coerce_polars_col_train(col: Any, explicit_cat: bool) -> tuple[np.ndarray, bool, dict[str, float] | None]:
+    import polars as pl
+
+    dtype = col.dtype
+    if dtype == pl.Boolean:
+        arr = col.cast(pl.Float64).to_numpy()
+        return np.ascontiguousarray(arr, dtype=np.float64), False, None
+
+    if dtype in (pl.Categorical, pl.Enum, pl.String, pl.Utf8):
+        # Never use .to_physical() for Polars Categorical: physical u32 codes are per-Series.
+        arr, cat_map = _encode_strings_train(col.cast(pl.String).to_list())
+        return arr, True, cat_map
+
+    if dtype.is_numeric():
+        arr = np.ascontiguousarray(col.cast(pl.Float64).to_numpy(), dtype=np.float64)
+        if explicit_cat:
+            return _sanitize_numeric_cat(arr), True, None
+        return arr, False, None
+
+    arr, cat_map = _encode_strings_train(col.cast(pl.String).to_list())
+    return arr, True, cat_map
+
+
+def _coerce_polars_col_predict(
+    col: Any, is_cat: bool, cat_map: dict[str, float] | None
+) -> np.ndarray:
+    import polars as pl
+
+    dtype = col.dtype
+    if cat_map is not None:
+        return _encode_strings_predict(col.cast(pl.String).to_list(), cat_map)
+
+    if dtype == pl.Boolean or dtype.is_numeric():
+        arr = np.ascontiguousarray(col.cast(pl.Float64).to_numpy(), dtype=np.float64)
+        return _sanitize_numeric_cat(arr) if is_cat else arr
+
+    raise ValueError(
+        f"Expected numeric column at predict time, got polars dtype {dtype!r}"
+    )
+
+
+def _coerce_pyarrow_col_train(col: Any, explicit_cat: bool) -> tuple[np.ndarray, bool, dict[str, float] | None]:
+    import pyarrow as pa
+
+    t = col.type
+    if pa.types.is_boolean(t):
+        arr = col.cast(pa.float64()).to_numpy(zero_copy_only=False)
+        return np.ascontiguousarray(arr, dtype=np.float64), False, None
+
+    if (
+        pa.types.is_string(t)
+        or pa.types.is_large_string(t)
+        or pa.types.is_dictionary(t)
+    ):
+        arr, cat_map = _encode_strings_train(col.cast(pa.string()).to_pylist())
+        return arr, True, cat_map
+
+    if pa.types.is_integer(t) or pa.types.is_floating(t) or pa.types.is_decimal(t):
+        arr = col.cast(pa.float64()).to_numpy(zero_copy_only=False)
+        arr = np.ascontiguousarray(arr, dtype=np.float64)
+        if explicit_cat:
+            return _sanitize_numeric_cat(arr), True, None
+        return arr, False, None
+
+    arr, cat_map = _encode_strings_train(col.cast(pa.string()).to_pylist())
+    return arr, True, cat_map
+
+
+def _coerce_pyarrow_col_predict(
+    col: Any, is_cat: bool, cat_map: dict[str, float] | None
+) -> np.ndarray:
+    import pyarrow as pa
+
+    t = col.type
+    if cat_map is not None:
+        return _encode_strings_predict(col.cast(pa.string()).to_pylist(), cat_map)
+
+    if (
+        pa.types.is_boolean(t)
+        or pa.types.is_integer(t)
+        or pa.types.is_floating(t)
+        or pa.types.is_decimal(t)
+    ):
+        arr = col.cast(pa.float64()).to_numpy(zero_copy_only=False)
+        arr = np.ascontiguousarray(arr, dtype=np.float64)
+        return _sanitize_numeric_cat(arr) if is_cat else arr
+
+    raise ValueError(
+        f"Expected numeric column at predict time, got pyarrow type {t!r}"
+    )
+
+
+def coerce_train_features(
+    X: Any,
+    cat_features: Sequence[int | str] | np.ndarray | None = None,
+) -> tuple[list[np.ndarray] | np.ndarray, np.ndarray, CoercedSchema]:
+    """Coerce training features into Rust-ready arrays and fit a CoercedSchema."""
+    if _is_pandas_df(X):
+        feature_names = tuple(str(c) for c in X.columns)
+        n_features = len(feature_names)
+        cat_indices = _resolve_cat_indices(cat_features, n_features, feature_names)
+        cols: list[np.ndarray] = []
+        is_cat = np.zeros(n_features, dtype=bool)
+        cat_maps: list[dict[str, float] | None] = []
+        for i in range(n_features):
+            arr, c_flag, c_map = _coerce_pandas_col_train(X.iloc[:, i], i in cat_indices)
+            cols.append(arr)
+            is_cat[i] = c_flag
+            cat_maps.append(c_map)
+        schema = CoercedSchema(
+            n_features=n_features,
+            feature_names=feature_names,
+            is_cat=is_cat,
+            cat_maps=tuple(cat_maps),
+        )
+        return cols, is_cat, schema
+
+    if _is_polars_df(X):
+        feature_names = tuple(X.columns)
+        n_features = len(feature_names)
+        cat_indices = _resolve_cat_indices(cat_features, n_features, feature_names)
+        cols = []
+        is_cat = np.zeros(n_features, dtype=bool)
+        cat_maps = []
+        for i, name in enumerate(feature_names):
+            arr, c_flag, c_map = _coerce_polars_col_train(X.get_column(name), i in cat_indices)
+            cols.append(arr)
+            is_cat[i] = c_flag
+            cat_maps.append(c_map)
+        schema = CoercedSchema(
+            n_features=n_features,
+            feature_names=feature_names,
+            is_cat=is_cat,
+            cat_maps=tuple(cat_maps),
+        )
+        return cols, is_cat, schema
+
+    if _is_pyarrow_table(X):
+        feature_names = tuple(X.column_names)
+        n_features = len(feature_names)
+        cat_indices = _resolve_cat_indices(cat_features, n_features, feature_names)
+        cols = []
+        is_cat = np.zeros(n_features, dtype=bool)
+        cat_maps = []
+        for i in range(n_features):
+            arr, c_flag, c_map = _coerce_pyarrow_col_train(X.column(i), i in cat_indices)
+            cols.append(arr)
+            is_cat[i] = c_flag
+            cat_maps.append(c_map)
+        schema = CoercedSchema(
+            n_features=n_features,
+            feature_names=feature_names,
+            is_cat=is_cat,
+            cat_maps=tuple(cat_maps),
+        )
+        return cols, is_cat, schema
+
+    # NumPy array / array-like fallback
+    arr = np.asarray(X)
+    if arr.ndim != 2:
+        raise ValueError(f"Expected 2D array for X, got {arr.ndim}D")
+    n_rows, n_features = arr.shape
+    cat_indices = _resolve_cat_indices(cat_features, n_features, None)
+
+    if arr.dtype.kind in ("U", "S", "O"):
+        cols = []
+        is_cat = np.zeros(n_features, dtype=bool)
+        cat_maps = []
+        for i in range(n_features):
+            col_arr, c_map = _encode_strings_train(arr[:, i].tolist())
+            cols.append(col_arr)
+            is_cat[i] = True
+            cat_maps.append(c_map)
+        schema = CoercedSchema(
+            n_features=n_features,
+            feature_names=None,
+            is_cat=is_cat,
+            cat_maps=tuple(cat_maps),
+        )
+        return cols, is_cat, schema
+
+    if np.issubdtype(arr.dtype, np.bool_):
+        f_arr = np.ascontiguousarray(arr, dtype=np.float64)
+        is_cat = np.zeros(n_features, dtype=bool)
+        schema = CoercedSchema(
+            n_features=n_features,
+            feature_names=None,
+            is_cat=is_cat,
+            cat_maps=(None,) * n_features,
+        )
+        return f_arr, is_cat, schema
+
+    if not np.issubdtype(arr.dtype, np.number):
+        raise TypeError(f"Unsupported array dtype {arr.dtype!r} for X")
+
+    is_cat = np.zeros(n_features, dtype=bool)
+    for idx in cat_indices:
+        is_cat[idx] = True
+
+    if cat_indices:
+        cols = []
+        for i in range(n_features):
+            col_f = np.ascontiguousarray(arr[:, i], dtype=np.float64)
+            if i in cat_indices:
+                col_f = _sanitize_numeric_cat(col_f)
+            cols.append(col_f)
+        schema = CoercedSchema(
+            n_features=n_features,
+            feature_names=None,
+            is_cat=is_cat,
+            cat_maps=(None,) * n_features,
+        )
+        return cols, is_cat, schema
+
+    # Pure numeric 2D fast path: preserve F-order or C-order float64 directly
+    if arr.dtype == np.float64 and (arr.flags.f_contiguous or arr.flags.c_contiguous):
+        f_arr = arr
+    else:
+        f_arr = np.ascontiguousarray(arr, dtype=np.float64)
+    schema = CoercedSchema(
+        n_features=n_features,
+        feature_names=None,
+        is_cat=is_cat,
+        cat_maps=(None,) * n_features,
+    )
+    return f_arr, is_cat, schema
+
+
+def _reorder_dataframe_cols(
+    col_names: tuple[str, ...], schema: CoercedSchema
+) -> list[int]:
+    if schema.feature_names is None:
+        if len(col_names) != schema.n_features:
+            raise ValueError(
+                f"X has {len(col_names)} features, expected {schema.n_features}"
+            )
+        return list(range(schema.n_features))
+
+    if len(col_names) != schema.n_features:
+        raise ValueError(
+            f"X has {len(col_names)} features, expected {schema.n_features}"
+        )
+    name_to_pos = {name: i for i, name in enumerate(col_names)}
+    order: list[int] = []
+    for expected in schema.feature_names:
+        pos = name_to_pos.get(expected)
+        if pos is None:
+            raise ValueError(f"Missing expected column {expected!r} in X")
+        order.append(pos)
+    return order
+
+
+def coerce_predict_features(
+    X: Any, schema: CoercedSchema
+) -> list[np.ndarray] | np.ndarray:
+    """Coerce prediction features using a previously fitted CoercedSchema."""
+    if _is_pandas_df(X):
+        col_names = tuple(str(c) for c in X.columns)
+        order = _reorder_dataframe_cols(col_names, schema)
+        return [
+            _coerce_pandas_col_predict(
+                X.iloc[:, pos], bool(schema.is_cat[i]), schema.cat_maps[i]
+            )
+            for i, pos in enumerate(order)
+        ]
+
+    if _is_polars_df(X):
+        col_names = tuple(X.columns)
+        order = _reorder_dataframe_cols(col_names, schema)
+        return [
+            _coerce_polars_col_predict(
+                X.get_column(col_names[pos]), bool(schema.is_cat[i]), schema.cat_maps[i]
+            )
+            for i, pos in enumerate(order)
+        ]
+
+    if _is_pyarrow_table(X):
+        col_names = tuple(X.column_names)
+        order = _reorder_dataframe_cols(col_names, schema)
+        return [
+            _coerce_pyarrow_col_predict(
+                X.column(pos), bool(schema.is_cat[i]), schema.cat_maps[i]
+            )
+            for i, pos in enumerate(order)
+        ]
+
+    arr = np.asarray(X)
+    if arr.ndim != 2:
+        raise ValueError(f"Expected 2D array for X, got {arr.ndim}D")
+    _, n_features = arr.shape
+    if n_features != schema.n_features:
+        raise ValueError(
+            f"X has {n_features} features, expected {schema.n_features}"
+        )
+
+    if any(m is not None for m in schema.cat_maps):
+        cols: list[np.ndarray] = []
+        for i in range(n_features):
+            c_map = schema.cat_maps[i]
+            if c_map is not None:
+                cols.append(_encode_strings_predict(arr[:, i].tolist(), c_map))
+            else:
+                col_f = np.ascontiguousarray(arr[:, i], dtype=np.float64)
+                if schema.is_cat[i]:
+                    col_f = _sanitize_numeric_cat(col_f)
+                cols.append(col_f)
+        return cols
+
+    if np.issubdtype(arr.dtype, np.bool_):
+        return np.ascontiguousarray(arr, dtype=np.float64)
+
+    if not np.issubdtype(arr.dtype, np.number):
+        raise TypeError(f"Unsupported array dtype {arr.dtype!r} for X")
+
+    if np.any(schema.is_cat):
+        cols = []
+        for i in range(n_features):
+            col_f = np.ascontiguousarray(arr[:, i], dtype=np.float64)
+            if schema.is_cat[i]:
+                col_f = _sanitize_numeric_cat(col_f)
+            cols.append(col_f)
+        return cols
+
+    if arr.dtype == np.float64 and (arr.flags.f_contiguous or arr.flags.c_contiguous):
+        return arr
+    return np.ascontiguousarray(arr, dtype=np.float64)
+
+
+def _hash_u64(val: Any) -> int:
+    digest = hashlib.sha256(str(val).encode("utf-8")).digest()
+    return int.from_bytes(digest[:8], "little")
+
+
+def coerce_groups(groups: Any, n_rows: int) -> np.ndarray | None:
+    if groups is None:
+        return None
+    if hasattr(groups, "to_numpy"):
+        arr = groups.to_numpy()
+    else:
+        arr = np.asarray(groups)
+    if arr.ndim != 1:
+        raise ValueError(f"groups must be 1D, got {arr.ndim}D")
+    if len(arr) != n_rows:
+        raise ValueError(f"groups length {len(arr)} != n_rows {n_rows}")
+
+    if arr.dtype == np.uint64:
+        return np.ascontiguousarray(arr, dtype=np.uint64)
+    if np.issubdtype(arr.dtype, np.integer) and (len(arr) == 0 or int(arr.min()) >= 0):
+        return np.ascontiguousarray(arr, dtype=np.uint64)
+
+    hashed = [_hash_u64(v) for v in arr.tolist()]
+    return np.asarray(hashed, dtype=np.uint64)
+
+
+def coerce_sample_weight(sample_weight: Any, n_rows: int) -> np.ndarray | None:
+    if sample_weight is None:
+        return None
+    if hasattr(sample_weight, "to_numpy"):
+        arr = sample_weight.to_numpy(dtype=np.float64)
+    else:
+        arr = np.asarray(sample_weight, dtype=np.float64)
+    if arr.ndim != 1:
+        raise ValueError(f"sample_weight must be 1D, got {arr.ndim}D")
+    if len(arr) != n_rows:
+        raise ValueError(f"sample_weight length {len(arr)} != n_rows {n_rows}")
+    return np.ascontiguousarray(arr, dtype=np.float64)
+
+
+def coerce_folds(
+    folds: Iterable[tuple[Iterable[int], Iterable[int]]] | None,
+) -> list[tuple[list[int], list[int]]] | None:
+    if folds is None:
+        return None
+    out: list[tuple[list[int], list[int]]] = []
+    for pair in folds:
+        tr_raw, va_raw = pair
+        tr = [int(i) for i in tr_raw]
+        va = [int(i) for i in va_raw]
+        if (tr and min(tr) < 0) or (va and min(va) < 0):
+            raise ValueError("fold indices must be non-negative")
+        out.append((tr, va))
+    return out
