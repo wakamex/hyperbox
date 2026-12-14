@@ -448,15 +448,15 @@ def make_optical_favicon_svg(px: int, dark: bool = True, mono: bool = False) -> 
     )
 
 
-def make_banner_svg(dark: bool, w: int = 1280, h: int = 360, solid_bg: bool = False) -> str:
+def make_banner_svg(dark: bool, w: int = 1002, h: int = 196, solid_bg: bool = False) -> str:
     pal = DARK_PAL if dark else LIGHT_PAL
-    mark_size = 216.0
+    mark_size = 196.0
     s = mark_size / 128.0
-    mx = 104.0
-    my = (h - mark_size) * 0.5
-    tx = 360.0
-    wm_svg = wordmark_path_svg(WORDMARK, tx, 182.0, 104.0, -2.0, pal["text"])
-    bg_rect = f'  <rect width="{w}" height="{h}" rx="18" fill="{pal["bg"]}"/>\n' if solid_bg else ""
+    mx = 4.0
+    my = (h - mark_size) * 0.5  # 0.0 -> only the mark's own 14px optical margin!
+    tx = 230.0
+    wm_svg = wordmark_path_svg(WORDMARK, tx, 108.0, 102.0, -2.0, pal["text"])
+    bg_rect = f'  <rect width="{w}" height="{h}" rx="10" fill="{pal["bg"]}"/>\n' if solid_bg else ""
     return f'''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}">
   <defs>
     {hbox_defs(pal, "bn")}
@@ -465,7 +465,7 @@ def make_banner_svg(dark: bool, w: int = 1280, h: int = 360, solid_bg: bool = Fa
     {hbox_svg_body(pal, "bn")}
   </g>
   {wm_svg}
-  <text x="{tx + 3:.1f}" y="246" font-family="Montserrat, Noto Sans, sans-serif" font-size="27" font-weight="500" letter-spacing="-0.2" fill="{pal['muted']}">{BANNER_TAGLINE}</text>
+  <text x="{tx + 3:.1f}" y="170" font-family="Montserrat, Noto Sans, sans-serif" font-size="26" font-weight="500" letter-spacing="-0.2" fill="{pal['muted']}">{BANNER_TAGLINE}</text>
 </svg>
 '''
 
