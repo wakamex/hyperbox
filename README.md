@@ -6,7 +6,7 @@
   </picture>
 </p>
 
-hyperbox is a pure-Rust, CPU Gradient-Boosted Decision Tree (GBDT) library built around a single column-major quantized engine (`src/vgbt.rs`) with zero C++ dependencies and only [Rayon](https://github.com/rayon-rs/rayon) required by default. It combines leaf-wise and oblivious tree topologies, vector-leaf and per-class scalar multiclass trees, extrapolation-safe branch-feature linear leaves, histogram-native piecewise-linear and continuous-hinge split gains, global smooth trend initialization, native categorical splitting, shared-memory multi-chain automatic ensembling (`src/auto.rs`), an opt-in Step-0 swappable external entity sufficient-statistic store (`src/entity.rs`), an optional distributional heavy-tail head, and an exact Rust Bradley-Terry Elo evaluator (`src/elo.rs`).
+hyperbox is a pure-Rust, CPU Gradient-Boosted Decision Tree (GBDT) library with zero C++ dependencies, fold-shared quantization, and built-in multi-chain automatic ensembling (`AutoMode::{Fast, Standard, Best}`). It ships both a native Rust crate (with only [Rayon](https://github.com/rayon-rs/rayon) required by default) and scikit-learn-compatible Python bindings.
 
 ## Motivation
 
