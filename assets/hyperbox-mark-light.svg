@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="512" height="512">
+  <defs><linearGradient id="mk_copper" x1="48" y1="24" x2="86" y2="58" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#E63B00"/><stop offset="100%" stop-color="#BD2900"/></linearGradient></defs>
+  <polygon fill="#12151A" points="92.44,99.25 104.21,102.24 104.21,25.76 92.44,28.75"/>
+  <polygon fill="#0A0C0F" points="24.83,25.80 92.44,28.75 104.21,25.76 31.41,22.26"/>
+  <polygon fill="#12151A" points="31.41,105.74 104.21,102.24 92.44,99.25 24.83,102.20"/>
+  <polygon fill="#12151A" points="47.59,102.99 51.83,104.76 51.83,72.36 47.59,72.00"/>
+  <polygon fill="#751600" points="47.59,56.00 51.83,55.64 51.83,23.24 47.59,25.01"/>
+  <polygon fill="#5E6672" points="13.11,113.63 18.67,118.30 18.67,9.70 13.11,14.37"/>
+  <path fill="#282D35" fill-rule="evenodd" d="M18.67,9.70 L114.60,15.62 L114.60,112.38 L18.67,118.30 Z M31.41,22.26 L51.83,23.24 L51.83,55.64 L86.26,55.98 L86.26,24.90 L104.21,25.76 L104.21,102.24 L86.26,103.10 L86.26,72.02 L51.83,72.36 L51.83,104.76 L31.41,105.74 Z"/>
+  <polygon fill="url(#mk_copper)" points="51.83,23.24 86.26,24.90 86.26,55.98 51.83,55.64"/>
+</svg>
