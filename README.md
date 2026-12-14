@@ -116,19 +116,6 @@ hyperbox's multi-chain portfolios (`AutoMode::{Fast, Standard, Best}`) were deve
 
 On the full 51-task TabArena v0.1 all-fold evaluation (816 splits, untouched folds `1..K`), `AutoMode::Standard` with zero external HPO is statistically tied with multi-hour tuned-and-ensembled CatBoost (`p = 0.330`) and [LightGBM](https://lightgbm.readthedocs.io/) (`p = 0.759`), ahead of single-model defaults across every major family (`CAT` 31/51, [XGBoost](https://xgboost.readthedocs.io/) 45/51, `GBM` 48/51, `RealMLP_GPU` 42/51, `MNCA_GPU` 40/51, `TabM` 34/51, `XRFM_GPU` 45/51 and 33/51 tuned+ensembled), while trailing `RealMLP (tuned + ensemble)` (`+0.0481`, `p = 0.0018`) and pretrained `TabICLv2 (default)` (`+0.1056` mean / `+0.0331` median, `p < 0.0001`).
 
-For historical reference on the fold-0 TabArena-Lite leaderboard, the v3 balanced portfolio scored ahead of all cached GBDT baselines across all four slices (`1510.9 / 1497.3` in the 9-family arena, `1423.2 / 1416.9` across all 87 cached methods; `0` GBDTs ahead in any slice, trailing only four 4-hour [AutoGluon](https://auto.gluon.ai/) meta-ensembles, pretrained Tabular Foundation Models (TFMs), and 0 to 4 multi-hour GPU neural nets). Fold-0 Elo scores match Python `TabArenaContext.compare` (`only_valid_tasks=True`, `folds=[0]`) to `max |dElo| = 0.0000` via `src/elo.rs`.
-
-| Slice | Balanced (3-tier / solo) | Default M4 | Fast | Best other GBDT (200-cfg tuned+ens) | Best 9-fam neural/PFN (200-cfg) | Balanced median train / infer |
-| --- | --- | --- | --- | --- | --- | --- |
-| All 51 tasks, 9-family (30 methods) | 1510.9 / 1497.3 (#2 overall, #1 GBDT) | 1457.7 (10.8s) | 1321.9 (3.1s) | GBM 1466.4 (1670s), CAT 1452.3 (4557s) | RealMLP_GPU 1576.5 (12241s), RealMLP tuned 1481.7 | 33.1s / 0.103s |
-| All 51 tasks, All-cached (87 methods) | 1423.2 / 1416.9 (#16/87, #1 GBDT) | 1395.8 (10.8s) | 1292.9 (3.1s) | GBM 1393.6, CAT 1389.8, CHIMERA 1367.4, XGB 1350.4 | RealMLP_GPU 1490.5, RealMLP tuned 1418.4, TA-TABM 1402.4 (6753s) | 33.1s / 0.103s |
-| Regression (13 tasks), 9-family | 1707.7 / 1694.1 (#2 overall, #1 GBDT) | 1661.8 (14.1s) | 1449.1 (3.5s) | GBM 1684.3 (3069s), CAT 1634.2 (12354s), XGB 1494.3 | RealMLP_GPU 1808.4 (20274s) | 57.3s / 0.990s |
-| Regression (13 tasks), All-cached (84) | 1566.6 / 1558.8 (#22/84, #1 GBDT) | 1540.0 (14.1s) | 1382.0 (3.5s) | GBM 1544.8, CAT 1508.4, CHIMERA 1446.3, XGB 1412.3 | RealMLP_GPU 1671.5, MNCA_GPU 1600.4 (16411s) | 57.3s / 0.990s |
-| Binary (30 tasks), 9-family | 1462.5 / 1450.7 (#2 overall, #1 GBDT) | 1407.9 (6.2s) | 1298.6 (2.2s) | GBM 1417.1 (1527s), CAT 1408.9 (3164s), XGB 1400.9 | RealMLP_GPU 1542.4, RealMLP tuned 1462.0, TA-TABM 1441.0 | 21.8s / 0.071s |
-| Binary (30 tasks), All-cached (85) | 1406.5 / 1401.1 (#18/85, #1 GBDT) | 1376.0 (6.2s) | 1283.1 (2.2s) | CHIMERA 1393.9 (2226s), CAT 1376.8, GBM 1373.3, XGB 1359.5 | RealMLP_GPU 1488.3, RealMLP tuned 1420.7, TA-ILTM 1409.5, TA-TABM 1407.6 | 21.8s / 0.071s |
-| Multiclass (8 tasks), 9-family | 1567.3 / 1549.0 (#1 overall, #1 GBDT) | 1504.5 (21.3s) | 1351.1 (6.9s) | CAT 1528.5 (5204s), GBM 1493.9 (1716s), XGB 1419.8 | RealMLP_GPU 1541.9 (5371s), TabPFNv2 1532.9 | 65.5s / 0.080s |
-| Multiclass (8 tasks), All-cached (85) | 1467.9 / 1459.6 (#15/85, #1 GBDT) | 1441.1 (21.3s) | 1335.5 (6.9s) | CAT 1457.5, GBM 1428.1, XGB 1365.8, CHIMERA 1305.5 | RealMLP_GPU 1456.0, TabPFNv2 1434.2, TA-TABM 1422.0 | 65.5s / 0.080s |
-
 ## Engine capabilities
 
 <p align="center">
