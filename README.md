@@ -1,8 +1,10 @@
-![hyperbox](assets/hyperbox-banner-dark.png)
-
-![hyperbox 3D and multi-dimensional ensemble loop](assets/hyperbox-loop.webp)
-
-# hyperbox
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/hyperbox-banner-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/hyperbox-banner-light.svg">
+    <img alt="hyperbox - Gradient-boosted trees in pure Rust. No tuning required." src="assets/hyperbox-banner-dark.svg" width="680">
+  </picture>
+</p>
 
 hyperbox is a pure-Rust, CPU Gradient-Boosted Decision Tree (GBDT) library built around a single column-major quantized engine (`src/vgbt.rs`) with zero C++ dependencies and only [Rayon](https://github.com/rayon-rs/rayon) required by default. It combines leaf-wise and oblivious tree topologies, vector-leaf and per-class scalar multiclass trees, extrapolation-safe branch-feature linear leaves, histogram-native piecewise-linear and continuous-hinge split gains, global smooth trend initialization, native categorical splitting, shared-memory multi-chain automatic ensembling (`src/auto.rs`), an opt-in Step-0 swappable external entity sufficient-statistic store (`src/entity.rs`), an optional distributional heavy-tail head, and an exact Rust Bradley-Terry Elo evaluator (`src/elo.rs`).
 
@@ -88,6 +90,10 @@ For historical reference on the fold-0 TabArena-Lite leaderboard, the v3 balance
 | Multiclass (8 tasks), All-cached (85) | 1467.9 / 1459.6 (#15/85, #1 GBDT) | 1441.1 (21.3s) | 1335.5 (6.9s) | CAT 1457.5, GBM 1428.1, XGB 1365.8, CHIMERA 1305.5 | RealMLP_GPU 1456.0, TabPFNv2 1434.2, TA-TABM 1422.0 | 65.5s / 0.080s |
 
 ## Engine capabilities
+
+<p align="center">
+  <img src="assets/hyperbox-loop.webp" alt="hyperbox 3D and multi-dimensional ensemble loop" width="260">
+</p>
 
 - Column-major quantized histogram engine (`src/vgbt.rs`): 255-bin `u8` quantile quantization (`0..=254`, `255` = missing) with Rayon parallelism, sibling histogram subtraction, compact per-tree `LeafStore` representation, and tiled prediction.
 - Unified tree topologies and multi-output layouts: leaf-wise (`TreeType::LeafWise`) and oblivious (`TreeType::Oblivious`) trees in the same engine, shared-split vector-leaf trees (`Loss::MultiL2` with missing-target `NaN` masking, `Loss::Softmax`, `Loss::Ordinal`, `Loss::OrdinalWeighted`, `Loss::HlGauss`), and `K` independent per-class scalar softmax trees (`Config::per_class_trees`) for multiclass classification.
