@@ -14,6 +14,8 @@ Standard tabular workflows in Rust either bind out to C++ toolchains (LightGBM, 
 
 ## Installation
 
+### Rust
+
 Add `hyperbox` to `Cargo.toml` (requires Rust 1.85+):
 
 ```sh
@@ -26,7 +28,45 @@ Enable optional versioned JSON serialization (`to_json` / `from_json`) with the 
 cargo add hyperbox --features serde
 ```
 
+### Python (from source)
+
+Python bindings (requires Python 3.10+ and Rust 1.85+) live in `python/` and build with [PyO3](https://pyo3.rs/) and [maturin](https://www.maturin.rs/):
+
+```sh
+cd python
+uv venv .venv
+uv pip install --python .venv/bin/python maturin numpy
+.venv/bin/maturin develop --release
+```
+
+Optional integrations work out of the box when [scikit-learn](https://scikit-learn.org/), [pandas](https://pandas.pydata.org/), [Polars](https://pola.rs/), or [PyArrow](https://arrow.apache.org/docs/python/) are installed alongside [NumPy](https://numpy.org/).
+
 ## Quick usage
+
+### Python (scikit-learn, pandas, Polars)
+
+`HyperboxRegressor` and `HyperboxClassifier` accept NumPy arrays, pandas DataFrames, Polars DataFrames, and PyArrow tables. String, categorical, and object columns are auto-detected as categorical (with unseen categories at predict time mapped to missing), `bool` columns are treated as numeric `0.0/1.0`, `NaN` values are supported natively, and integer-coded categoricals can be declared with `cat_features`.
+
+```python
+import pandas as pd
+from hyperbox import HyperboxClassifier, HyperboxRegressor
+
+clf = HyperboxClassifier(mode="standard", n_folds=5, cat_features=["zip_code"], n_jobs=8)
+clf.fit(X_train, y_train, groups=fold_groups, sample_weight=weights)
+
+oof_proba = clf.oof_              # out-of-fold predictions (n_samples,) or (n_samples, n_classes)
+covered = clf.oof_covered_        # boolean mask of rows covered by validation folds
+probs = clf.predict_proba(X_test) # (n_test, 2) for binary, (n_test, n_classes) for multiclass
+preds = clf.predict(X_test)       # mapped back to clf.classes_
+
+summary = clf.fit_summary()       # chosen ensemble chains, weights, and diagnostics
+payload = clf.to_json()           # portable JSON envelope + model weights
+clf2 = HyperboxClassifier.from_json(payload)
+```
+
+Both estimators implement `BaseEstimator` (`clone`, `Pipeline`, `cross_val_score`), `pickle`, `mode="fast" | "standard" | "best"`, and custom `folds` generators.
+
+### Rust
 
 Features `x` are passed column-major as `&[Vec<f64>]` (one `Vec<f64>` of length `n_rows` per feature). For `Loss::MultiL2 { n_outputs }`, targets `y` are passed row-major as `&[f64]` of length `n_rows * n_outputs` (with `f64::NAN` allowed for missing target entries).
 
@@ -122,17 +162,19 @@ For historical reference on the fold-0 TabArena-Lite leaderboard, the v3 balance
 - `src/entity.rs`: opt-in `EntityStoreModel`, `EntityConfig`, and `EntityStoreMode::{AdditiveOnly, Step0ThinDrop}` for zero-retrain `O(k)` entity cold-start, drift updates, and `O(1)` eviction.
 - `src/elo.rs`: exact TabArena-compatible Bradley-Terry Elo solver, average rank, winrate, improvability, and task-bootstrap confidence intervals.
 - `src/soft.rs`: preserved earlier soft-split oblivious prototype (formerly `softgbm`).
+- `python/`: PyO3/maturin Python bindings (`HyperboxRegressor`, `HyperboxClassifier`, NumPy/pandas/Polars/PyArrow coercion, and `unittest` suite), excluded from crates.io packages.
 - `assets/`: SVG/PNG logos, favicons, GitHub dark/light banners, social preview, frontier chart (`hyperbox-frontier.png`), seamless animated loop (`hyperbox-loop.webp`), and reproducible generator script (`assets/generate_brand.py`); excluded from crates.io packages by `Cargo.toml`'s `include` list.
 
 ## Development checks
 
-Run the release library unit tests (default and optional `serde` round-trip tests), documentation check, and crate packaging check:
+Run the release library unit tests (default and optional `serde` round-trip tests), documentation check, crate packaging check, and Python `unittest` suite:
 
 ```sh
 cargo test --release --locked
 cargo test --release --locked --all-features
 cargo doc --no-deps --all-features
 cargo package --locked
+cd python && .venv/bin/maturin develop --release && .venv/bin/python -m unittest discover -s tests -v
 ```
 
 ## License

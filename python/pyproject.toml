@@ -6,6 +6,7 @@ build-backend = "maturin"
 name = "hyperbox"
 version = "0.1.0"
 description = "Pure-Rust CPU gradient-boosted decision trees with zero-HPO auto-ensembling"
+readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
 dependencies = ["numpy>=1.24"]
