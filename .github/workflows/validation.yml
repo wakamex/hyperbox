@@ -74,7 +74,7 @@ jobs:
           tar -xzf dist/*.tar.gz -C sdist-check --strip-components=1
           uv venv .venv-sdist --python 3.13
           uv pip install --python .venv-sdist/bin/python maturin
-          .venv-sdist/bin/maturin build --release --out sdist-dist --manifest-path sdist-check/Cargo.toml --locked
+          .venv-sdist/bin/maturin build --release --out sdist-dist --manifest-path sdist-check/python/Cargo.toml --locked
 
   validate:
     name: validate

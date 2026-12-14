@@ -104,7 +104,7 @@ jobs:
         uses: PyO3/maturin-action@3e2bdf6ba6453a61e649744019b8a2d906c7eb38 # v1.51.0
         with:
           command: sdist
-          args: --out dist --manifest-path python/Cargo.toml --locked
+          args: --out dist --manifest-path python/Cargo.toml
 
       - name: Upload sdist artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
