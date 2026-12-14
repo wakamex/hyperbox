@@ -1,14 +1,6 @@
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/hyperbox-banner-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="assets/hyperbox-banner-light.svg">
-    <img alt="hyperbox - Gradient-boosted trees in pure Rust. No tuning required." src="assets/hyperbox-banner-dark.svg" width="760">
-  </picture>
-</p>
+![hyperbox](assets/hyperbox-social.png)
 
-<p align="center">
-  <img src="assets/hyperbox-loop.webp" alt="hyperbox 3D/4D multi-dimensional hyperbox ensemble loop" width="280">
-</p>
+![hyperbox 3D and multi-dimensional ensemble loop](assets/hyperbox-loop.webp)
 
 # hyperbox
 
@@ -136,10 +128,6 @@ cargo test --release --locked --all-features
 cargo doc --no-deps --all-features
 cargo package --locked
 ```
-
-## Historical note on hyperbox::soft
-
-The crate originated as `softgbm`, a soft-split oblivious tree prototype. That code remains available under `hyperbox::soft` (`src/soft.rs`).
 
 ## License
 
