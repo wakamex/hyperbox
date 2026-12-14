@@ -835,6 +835,72 @@ pub fn make_grouped_folds(
     Ok(folds)
 }
 
+/// Deterministic expanding-window temporal splitter: orders rows chronologically by `time[i]`,
+/// keeps equal timestamps in the same block, and builds up to `k` forward-chaining folds where
+/// each fold trains strictly on earlier blocks and validates on the next contiguous block.
+pub fn make_temporal_folds(
+    time: &[f64],
+    k: usize,
+) -> Result<Vec<(Vec<usize>, Vec<usize>)>, VgbtError> {
+    let n = time.len();
+    if k < 2 {
+        return Err(VgbtError::InvalidInput(format!(
+            "temporal CV requires k >= 2 (got {k})"
+        )));
+    }
+    if time.iter().any(|t| !t.is_finite()) {
+        return Err(VgbtError::InvalidInput(
+            "temporal CV requires finite time values (no NaN or Inf)".into(),
+        ));
+    }
+
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&a, &b| time[a].total_cmp(&time[b]));
+
+    let mut blocks: Vec<Vec<usize>> = Vec::new();
+    for idx in order {
+        if let Some(last) = blocks.last_mut()
+            && time[last[0]] == time[idx]
+        {
+            last.push(idx);
+        } else {
+            blocks.push(vec![idx]);
+        }
+    }
+    if blocks.len() < 2 {
+        return Err(VgbtError::InvalidInput(format!(
+            "temporal CV requires at least 2 distinct timestamps (got {})",
+            blocks.len()
+        )));
+    }
+
+    let n_chunks = (k + 1).min(blocks.len());
+    let target_size = n as f64 / n_chunks as f64;
+    let mut chunks: Vec<Vec<usize>> = Vec::with_capacity(n_chunks);
+    let mut cur: Vec<usize> = Vec::new();
+    for (i, blk) in blocks.iter().enumerate() {
+        cur.extend_from_slice(blk);
+        let remaining_blocks = blocks.len() - 1 - i;
+        let remaining_chunks = n_chunks - chunks.len() - 1;
+        if remaining_chunks > 0
+            && (cur.len() as f64 >= target_size || remaining_blocks <= remaining_chunks)
+        {
+            chunks.push(std::mem::take(&mut cur));
+        }
+    }
+    if !cur.is_empty() {
+        chunks.push(cur);
+    }
+
+    let mut folds = Vec::with_capacity(chunks.len() - 1);
+    let mut train_acc = chunks[0].clone();
+    for va in chunks.into_iter().skip(1) {
+        folds.push((train_acc.clone(), va.clone()));
+        train_acc.extend(va);
+    }
+    Ok(folds)
+}
+
 fn validate_train_inputs(
     x_tr: &[&[f64]],
     is_cat: &[bool],
@@ -5491,6 +5557,50 @@ mod tests {
         let oof_rmse = eval_task_error(&y, &oof, &cfg);
         assert!((oof_rmse - m.oof_error).abs() < 1e-12, "oof_error mismatch: {oof_rmse} vs {}", m.oof_error);
         assert!(oof_rmse < 0.7, "grouped AutoModel::fit_with rmse too high: {oof_rmse:.4}");
+    }
+
+    #[test]
+    fn temporal_folds_are_chronological_and_fit_with_oof_works() {
+        let mut rng = Rng::new(271);
+        let n_days = 24usize;
+        let per_day = 8usize;
+        let n = n_days * per_day;
+        let mut time = Vec::with_capacity(n);
+        let mut x0 = Vec::with_capacity(n);
+        let mut x1 = Vec::with_capacity(n);
+        let mut y = Vec::with_capacity(n);
+        for d in 0..n_days {
+            for s in 0..per_day {
+                // Reverse-ish order to verify sorting
+                let t = (n_days - 1 - d) as f64;
+                time.push(t);
+                let a = normal(&mut rng);
+                let b = (s as f64) * 0.1 + 0.2 * normal(&mut rng);
+                x0.push(a);
+                x1.push(b);
+                y.push(1.2 * a - 0.5 * b + 0.05 * t + 0.1 * normal(&mut rng));
+            }
+        }
+        let folds = make_temporal_folds(&time, 5).unwrap();
+        assert_eq!(folds.len(), 5);
+        for (tr, va) in &folds {
+            let max_tr = tr.iter().map(|&i| time[i]).fold(f64::NEG_INFINITY, f64::max);
+            let min_va = va.iter().map(|&i| time[i]).fold(f64::INFINITY, f64::min);
+            assert!(max_tr < min_va, "temporal fold leaked future time: max_tr={max_tr} >= min_va={min_va}");
+        }
+        let mut cfg = AutoConfig::regression(AutoMode::Fast);
+        cfg.n_folds = 5;
+        let out = AutoModel::fit_with(
+            &[x0, x1],
+            &[false, false],
+            &y,
+            AutoFitOptions { folds: Some(&folds), ..Default::default() },
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(out.oof.len(), n);
+        assert!(out.oof_covered.iter().any(|&c| !c), "initial prefix should remain uncovered");
+        assert!(out.oof_covered.iter().any(|&c| c), "later blocks should be OOF-covered");
     }
 
     #[cfg(feature = "serde")]

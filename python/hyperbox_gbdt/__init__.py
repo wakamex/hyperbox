@@ -2,6 +2,7 @@
 
 from importlib.metadata import PackageNotFoundError, version
 
+from ._coerce import make_temporal_folds
 from ._hyperbox import _AutoModel
 from .sklearn import HyperboxClassifier, HyperboxRegressor
 
@@ -14,4 +15,5 @@ __all__ = [
     "HyperboxClassifier",
     "HyperboxRegressor",
     "__version__",
+    "make_temporal_folds",
 ]

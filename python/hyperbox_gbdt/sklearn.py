@@ -15,6 +15,7 @@ from ._coerce import (
     coerce_predict_features,
     coerce_sample_weight,
     coerce_train_features,
+    make_temporal_folds,
     to_numpy_1d,
 )
 from ._hyperbox import _AutoModel
@@ -178,6 +179,7 @@ class HyperboxRegressor(_BaseHyperboxEstimator, RegressorMixin):
         sample_weight: Any = None,
         *,
         groups: Any = None,
+        time: Any = None,
         folds: Iterable[tuple[Iterable[int], Iterable[int]]] | None = None,
     ) -> HyperboxRegressor:
         x_data, is_cat, schema = coerce_train_features(X, cat_features=self.cat_features)
@@ -188,9 +190,16 @@ class HyperboxRegressor(_BaseHyperboxEstimator, RegressorMixin):
                 f"y must be 1D of length {n_rows}, got shape {y_arr.shape}"
             )
 
+        if time is not None and (groups is not None or folds is not None):
+            raise ValueError("time cannot be combined with groups or folds")
+
         groups_arr = coerce_groups(groups, n_rows)
         sw_arr = coerce_sample_weight(sample_weight, n_rows)
-        folds_list = coerce_folds(folds)
+        folds_list = (
+            make_temporal_folds(time, n_folds=self.n_folds)
+            if time is not None
+            else coerce_folds(folds)
+        )
 
         model, oof, oof_covered = _AutoModel.fit(
             x_data,
@@ -254,6 +263,7 @@ class HyperboxClassifier(_BaseHyperboxEstimator, ClassifierMixin):
         sample_weight: Any = None,
         *,
         groups: Any = None,
+        time: Any = None,
         folds: Iterable[tuple[Iterable[int], Iterable[int]]] | None = None,
     ) -> HyperboxClassifier:
         x_data, is_cat, schema = coerce_train_features(X, cat_features=self.cat_features)
@@ -278,9 +288,16 @@ class HyperboxClassifier(_BaseHyperboxEstimator, ClassifierMixin):
         task = "binary" if n_classes == 2 else "multiclass"
         y_arr = np.ascontiguousarray(y_idx, dtype=np.float64)
 
+        if time is not None and (groups is not None or folds is not None):
+            raise ValueError("time cannot be combined with groups or folds")
+
         groups_arr = coerce_groups(groups, n_rows)
         sw_arr = coerce_sample_weight(sample_weight, n_rows)
-        folds_list = coerce_folds(folds)
+        folds_list = (
+            make_temporal_folds(time, n_folds=self.n_folds, y=y_idx)
+            if time is not None
+            else coerce_folds(folds)
+        )
 
         model, oof, oof_covered = _AutoModel.fit(
             x_data,

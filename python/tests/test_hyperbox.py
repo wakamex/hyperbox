@@ -374,6 +374,37 @@ class TestHyperbox(unittest.TestCase):
         self.assertEqual(preds.shape, (2,))
         self.assertTrue(np.all(np.isfinite(preds)))
 
+    def test_temporal_folds_and_time_fit(self) -> None:
+        from hyperbox_gbdt import make_temporal_folds
+
+        rng = np.random.default_rng(7)
+        n = 60
+        time_num = np.repeat(np.arange(15)[::-1], 4)
+        X = rng.normal(size=(n, 3))
+        y = 1.5 * X[:, 0] - 0.7 * X[:, 1] + 0.05 * time_num + rng.normal(scale=0.1, size=n)
+
+        folds = make_temporal_folds(time_num, n_folds=4)
+        self.assertEqual(len(folds), 4)
+        for tr, va in folds:
+            self.assertLess(np.max(time_num[tr]), np.min(time_num[va]))
+
+        reg = HyperboxRegressor(mode="fast", n_folds=4).fit(X, y, time=time_num)
+        preds = reg.predict(X[:5])
+        self.assertEqual(preds.shape, (5,))
+        self.assertFalse(np.all(reg.oof_covered_))
+        self.assertTrue(np.any(reg.oof_covered_))
+
+        dates = np.array([f"2026-01-{int(d) + 1:02d}" for d in time_num])
+        y_cls = np.where(time_num < 3, 0, (X[:, 0] > 0).astype(int))
+        clf = HyperboxClassifier(mode="fast", n_folds=4).fit(X, y_cls, time=dates)
+        proba = clf.predict_proba(X[:5])
+        self.assertEqual(proba.shape, (5, 2))
+
+        with self.assertRaises(ValueError):
+            HyperboxRegressor(mode="fast").fit(X, y, time=time_num, groups=time_num)
+        with self.assertRaises(ValueError):
+            HyperboxRegressor(mode="fast").fit(X, y, time=time_num, folds=folds)
+
 
 if __name__ == "__main__":
     unittest.main()

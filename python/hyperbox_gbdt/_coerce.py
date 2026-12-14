@@ -648,3 +648,94 @@ def coerce_folds(
             raise ValueError("fold indices must be non-negative")
         out.append((tr, va))
     return out
+
+
+def _coerce_time_values(time: Any, n_rows: int) -> np.ndarray:
+    arr = to_numpy_1d(time)
+    if arr.ndim != 1 or len(arr) != n_rows:
+        raise ValueError(f"time must be 1D of length {n_rows}, got shape {arr.shape}")
+    if np.issubdtype(arr.dtype, np.datetime64):
+        if np.any(np.isnat(arr)):
+            raise ValueError("time contains missing values (NaT)")
+        return arr.astype("datetime64[ns]").astype(np.int64).astype(np.float64)
+    if np.issubdtype(arr.dtype, np.number):
+        vals = np.asarray(arr, dtype=np.float64)
+        if not np.all(np.isfinite(vals)):
+            raise ValueError("time contains non-finite values (NaN/Inf)")
+        return vals
+    try:
+        dt = np.asarray(arr, dtype="datetime64[ns]")
+        if np.any(np.isnat(dt)):
+            raise ValueError("time contains missing values (NaT)")
+        return dt.astype(np.int64).astype(np.float64)
+    except (ValueError, TypeError):
+        vals = np.asarray(arr, dtype=np.float64)
+        if not np.all(np.isfinite(vals)):
+            raise ValueError("time contains non-finite values (NaN/Inf)")
+        return vals
+
+
+def make_temporal_folds(
+    time: Any,
+    n_folds: int = 8,
+    *,
+    y: Any = None,
+) -> list[tuple[list[int], list[int]]]:
+    """Build deterministic expanding-window temporal ``(train_idx, val_idx)`` folds.
+
+    Rows are ordered chronologically by ``time`` while keeping equal timestamps together
+    in the same block. When ``y`` is provided, the initial training prefix is expanded if
+    needed so every class in ``y`` appears in the first fold's training split.
+    """
+    if n_folds < 2:
+        raise ValueError(f"temporal CV requires n_folds >= 2, got {n_folds}")
+    arr = to_numpy_1d(time)
+    n_rows = len(arr)
+    time_vals = _coerce_time_values(arr, n_rows)
+
+    order = np.argsort(time_vals, kind="mergesort")
+    sorted_t = time_vals[order]
+    uniq_t, starts = np.unique(sorted_t, return_index=True)
+    if len(uniq_t) < 2:
+        raise ValueError(
+            f"temporal CV requires at least 2 distinct timestamps, got {len(uniq_t)}"
+        )
+
+    blocks = np.split(order, starts[1:])
+    n_chunks = min(n_folds + 1, len(blocks))
+    target_size = n_rows / n_chunks
+
+    chunks: list[list[int]] = []
+    cur: list[int] = []
+    for i, blk in enumerate(blocks):
+        cur.extend(blk.tolist())
+        remaining_blocks = len(blocks) - 1 - i
+        remaining_chunks = n_chunks - len(chunks) - 1
+        if remaining_chunks > 0 and (
+            len(cur) >= target_size or remaining_blocks <= remaining_chunks
+        ):
+            chunks.append(cur)
+            cur = []
+    if cur:
+        chunks.append(cur)
+
+    train_acc: list[int] = list(chunks[0])
+    start_chunk = 1
+    if y is not None:
+        y_arr = to_numpy_1d(y)
+        if len(y_arr) != n_rows:
+            raise ValueError(f"y length {len(y_arr)} != time length {n_rows}")
+        all_classes = set(np.unique(y_arr).tolist())
+        while start_chunk < len(chunks) and set(np.unique(y_arr[train_acc]).tolist()) != all_classes:
+            train_acc.extend(chunks[start_chunk])
+            start_chunk += 1
+        if start_chunk >= len(chunks):
+            raise ValueError(
+                "temporal CV could not cover all classes in any training prefix"
+            )
+
+    folds: list[tuple[list[int], list[int]]] = []
+    for ch in chunks[start_chunk:]:
+        folds.append((list(train_acc), ch))
+        train_acc.extend(ch)
+    return folds
