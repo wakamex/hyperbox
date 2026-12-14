@@ -9,11 +9,13 @@ import numpy as np
 
 from ._coerce import (
     CoercedSchema,
+    _is_missing_scalar,
     coerce_folds,
     coerce_groups,
     coerce_predict_features,
     coerce_sample_weight,
     coerce_train_features,
+    to_numpy_1d,
 )
 from ._hyperbox import _AutoModel
 
@@ -114,7 +116,7 @@ class _BaseHyperboxEstimator(BaseEstimator):
             k: _json_safe_param(v) for k, v in self.get_params(deep=False).items()
         }
         payload: dict[str, Any] = {
-            "format": "hyperbox-python-v1",
+            "format": "hyperbox-gbdt-v1",
             "estimator": type(self).__name__,
             "params": params,
             "schema": self._schema.to_dict(),
@@ -128,7 +130,7 @@ class _BaseHyperboxEstimator(BaseEstimator):
     def from_json(cls, json_str: str) -> Any:
         """Deserialize an estimator previously saved with to_json()."""
         payload = json.loads(json_str)
-        if payload.get("format") != "hyperbox-python-v1":
+        if payload.get("format") != "hyperbox-gbdt-v1":
             raise ValueError(f"Unsupported hyperbox JSON format: {payload.get('format')!r}")
         est_name = payload.get("estimator")
         if est_name != cls.__name__:
@@ -173,15 +175,14 @@ class HyperboxRegressor(_BaseHyperboxEstimator, RegressorMixin):
         self,
         X: Any,
         y: Any,
-        *,
         sample_weight: Any = None,
+        *,
         groups: Any = None,
         folds: Iterable[tuple[Iterable[int], Iterable[int]]] | None = None,
     ) -> HyperboxRegressor:
         x_data, is_cat, schema = coerce_train_features(X, cat_features=self.cat_features)
         n_rows = _n_rows_of(x_data)
-        y_raw = y.to_numpy() if hasattr(y, "to_numpy") else np.asarray(y)
-        y_arr = np.ascontiguousarray(y_raw, dtype=np.float64)
+        y_arr = np.ascontiguousarray(to_numpy_1d(y), dtype=np.float64)
         if y_arr.ndim != 1 or len(y_arr) != n_rows:
             raise ValueError(
                 f"y must be 1D of length {n_rows}, got shape {y_arr.shape}"
@@ -250,18 +251,23 @@ class HyperboxClassifier(_BaseHyperboxEstimator, ClassifierMixin):
         self,
         X: Any,
         y: Any,
-        *,
         sample_weight: Any = None,
+        *,
         groups: Any = None,
         folds: Iterable[tuple[Iterable[int], Iterable[int]]] | None = None,
     ) -> HyperboxClassifier:
         x_data, is_cat, schema = coerce_train_features(X, cat_features=self.cat_features)
         n_rows = _n_rows_of(x_data)
-        y_raw = y.to_numpy() if hasattr(y, "to_numpy") else np.asarray(y)
+        y_raw = to_numpy_1d(y)
         if y_raw.ndim != 1 or len(y_raw) != n_rows:
             raise ValueError(
                 f"y must be 1D of length {n_rows}, got shape {y_raw.shape}"
             )
+        if np.issubdtype(y_raw.dtype, np.floating):
+            if np.any(np.isnan(y_raw)):
+                raise ValueError("y contains missing values (NaN)")
+        elif y_raw.dtype == object and any(_is_missing_scalar(v) for v in y_raw.tolist()):
+            raise ValueError("y contains missing values (None/NaN)")
 
         classes, y_idx = np.unique(y_raw, return_inverse=True)
         n_classes = len(classes)

@@ -7,7 +7,8 @@ import unittest
 
 import numpy as np
 
-from hyperbox_gbdt import HyperboxClassifier, HyperboxRegressor
+from hyperbox_gbdt import HyperboxClassifier, HyperboxRegressor, __version__
+from hyperbox_gbdt._hyperbox import _AutoModel
 
 try:
     import sklearn  # noqa: F401
@@ -33,6 +34,13 @@ try:
     HAS_POLARS = True
 except ImportError:
     HAS_POLARS = False
+
+try:
+    import pyarrow as pa
+
+    HAS_PYARROW = True
+except ImportError:
+    HAS_PYARROW = False
 
 
 def _make_reg_data(n: int = 80, seed: int = 0) -> tuple[np.ndarray, np.ndarray]:
@@ -264,6 +272,107 @@ class TestHyperbox(unittest.TestCase):
         scores = cross_val_score(pipe, X, y, cv=2)
         self.assertEqual(len(scores), 2)
         self.assertTrue(np.all(np.isfinite(scores)))
+
+    def test_n_jobs_positional_weight_missing_y_and_mixed_list(self) -> None:
+        self.assertTrue(isinstance(__version__, str) and len(__version__) > 0)
+        self.assertEqual(_AutoModel.__module__, "hyperbox_gbdt._hyperbox")
+
+        X, y = _make_reg_data(n=50, seed=15)
+        sw = np.ones(len(y))
+        reg = HyperboxRegressor(mode="fast", n_folds=3, n_jobs=-1)
+        reg.fit(X, y, sw)
+        self.assertEqual(reg.predict(X, n_jobs=-1).shape, (len(y),))
+
+        with self.assertRaises(ValueError):
+            HyperboxRegressor(mode="fast", n_folds=3, n_jobs=0).fit(X, y)
+        with self.assertRaises(ValueError):
+            HyperboxRegressor(mode="fast", n_folds=3, n_jobs=-2).fit(X, y)
+
+        # Classifier rejects NaN / None in y
+        X_c, y_c = _make_binary_data(n=40, seed=16)
+        y_nan = y_c.astype(float)
+        y_nan[0] = np.nan
+        with self.assertRaises(ValueError):
+            HyperboxClassifier(mode="fast", n_folds=3).fit(X_c, y_nan)
+
+        y_obj = np.array(["a", None] * 20, dtype=object)
+        with self.assertRaises(ValueError):
+            HyperboxClassifier(mode="fast", n_folds=3).fit(X_c, y_obj)
+
+        # Mixed Python list preserves numeric column as numeric
+        X_mix = [[float(i), "red" if i % 2 == 0 else "blue"] for i in range(40)]
+        y_mix = np.array([float(i) + (1.0 if i % 2 == 0 else 0.0) for i in range(40)])
+        reg_mix = HyperboxRegressor(mode="fast", n_folds=3).fit(X_mix, y_mix)
+        self.assertEqual(reg_mix.is_cat_.tolist(), [False, True])
+        self.assertEqual(reg_mix.predict([[1.0, "red"], [None, "green"]]).shape, (2,))
+
+    @unittest.skipUnless(HAS_PANDAS, "pandas not installed")
+    def test_pandas_empty_cat_all_null_and_duplicate_cols(self) -> None:
+        rng = np.random.default_rng(17)
+        df = pd.DataFrame(
+            {
+                "num": rng.normal(size=40),
+                "cat": pd.Series(["a", "b"] * 20, dtype="category"),
+            }
+        )
+        y = df["num"].to_numpy() + rng.normal(scale=0.1, size=40)
+        reg = HyperboxRegressor(mode="fast", n_folds=3).fit(df, y)
+
+        df_pred = pd.DataFrame(
+            {
+                "num": pd.Series([None, None], dtype=object),
+                "cat": pd.Series([None, None], dtype="category"),
+            }
+        )
+        preds = reg.predict(df_pred)
+        self.assertEqual(preds.shape, (2,))
+        self.assertTrue(np.all(np.isfinite(preds)))
+
+        df_dup = pd.DataFrame([[1.0, 2.0], [3.0, 4.0]], columns=["a", "a"])
+        with self.assertRaises(ValueError):
+            HyperboxRegressor(mode="fast", n_folds=2).fit(df_dup, [1.0, 2.0])
+
+    @unittest.skipUnless(HAS_POLARS, "polars not installed")
+    def test_polars_series_sw_groups_and_all_null(self) -> None:
+        rng = np.random.default_rng(18)
+        df = pl.DataFrame({"x1": rng.normal(size=40), "x2": rng.normal(size=40)})
+        y = pl.Series("y", rng.normal(size=40))
+        sw = pl.Series("sw", np.ones(40))
+        grp = pl.Series("grp", [f"g{i % 5}" for i in range(40)])
+        reg = HyperboxRegressor(mode="fast", n_folds=3).fit(df, y, sw, groups=grp)
+
+        df_null = pl.DataFrame({"x1": [None, None], "x2": [0.1, -0.1]})
+        preds = reg.predict(df_null)
+        self.assertEqual(preds.shape, (2,))
+        self.assertTrue(np.all(np.isfinite(preds)))
+
+    @unittest.skipUnless(HAS_PYARROW, "pyarrow not installed")
+    def test_pyarrow_table_and_series(self) -> None:
+        rng = np.random.default_rng(19)
+        tbl = pa.table(
+            {
+                "num": pa.array(rng.normal(size=40).tolist(), type=pa.float64()),
+                "flag": pa.array([i % 2 == 0 for i in range(40)], type=pa.bool_()),
+                "city": pa.array(["ny" if i % 2 == 0 else "sf" for i in range(40)], type=pa.string()),
+            }
+        )
+        y = pa.array(rng.normal(size=40).tolist(), type=pa.float64())
+        sw = pa.array([1.0] * 40, type=pa.float64())
+        grp = pa.array([f"g{i % 4}" for i in range(40)], type=pa.string())
+
+        reg = HyperboxRegressor(mode="fast", n_folds=3).fit(tbl, y, sw, groups=grp)
+        self.assertEqual(reg.is_cat_.tolist(), [False, False, True])
+
+        tbl_pred = pa.table(
+            {
+                "city": pa.array(["sf", None], type=pa.string()),
+                "flag": pa.array([True, None], type=pa.bool_()),
+                "num": pa.array([None, None], type=pa.null()),
+            }
+        )
+        preds = reg.predict(tbl_pred)
+        self.assertEqual(preds.shape, (2,))
+        self.assertTrue(np.all(np.isfinite(preds)))
 
 
 if __name__ == "__main__":

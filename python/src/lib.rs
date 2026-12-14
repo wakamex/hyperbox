@@ -14,16 +14,19 @@ fn map_hyperbox_err(err: HyperboxError) -> PyErr {
     PyValueError::new_err(err.to_string())
 }
 
-fn with_n_jobs<R: Send>(n_jobs: Option<usize>, f: impl FnOnce() -> R + Send) -> PyResult<R> {
+fn with_n_jobs<R: Send>(n_jobs: Option<isize>, f: impl FnOnce() -> R + Send) -> PyResult<R> {
     match n_jobs {
+        None | Some(-1) => Ok(f()),
         Some(n) if n > 0 => {
             let pool = rayon::ThreadPoolBuilder::new()
-                .num_threads(n)
+                .num_threads(n as usize)
                 .build()
                 .map_err(|e| PyRuntimeError::new_err(format!("failed to build thread pool: {e}")))?;
             Ok(pool.install(f))
         }
-        _ => Ok(f()),
+        Some(n) => Err(PyValueError::new_err(format!(
+            "n_jobs must be >= 1, -1, or None, got {n}"
+        ))),
     }
 }
 
@@ -158,7 +161,7 @@ fn with_col_slices<'py, R>(
     }
 }
 
-#[pyclass(frozen, module = "hyperbox._hyperbox", name = "_AutoModel")]
+#[pyclass(frozen, module = "hyperbox_gbdt._hyperbox", name = "_AutoModel")]
 pub struct PyAutoModel {
     inner: AutoModel,
 }
@@ -207,7 +210,7 @@ impl PyAutoModel {
         groups: Option<PyReadonlyArray1<'py, u64>>,
         sample_weight: Option<PyReadonlyArray1<'py, f64>>,
         folds: Option<Vec<(Vec<usize>, Vec<usize>)>>,
-        n_jobs: Option<usize>,
+        n_jobs: Option<isize>,
     ) -> PyResult<(Self, Py<PyArray1<f64>>, Py<PyArray1<bool>>)> {
         let task_parsed = parse_task(task, n_classes)?;
         let mode_parsed = parse_mode(mode)?;
@@ -259,7 +262,7 @@ impl PyAutoModel {
         &self,
         py: Python<'py>,
         x: &Bound<'py, PyAny>,
-        n_jobs: Option<usize>,
+        n_jobs: Option<isize>,
     ) -> PyResult<Py<PyArray1<f64>>> {
         let mat = extract_feature_matrix(x)?;
         let preds = with_col_slices(&mat, |cols| {
@@ -274,7 +277,7 @@ impl PyAutoModel {
         &self,
         py: Python<'py>,
         x: &Bound<'py, PyAny>,
-        n_jobs: Option<usize>,
+        n_jobs: Option<isize>,
     ) -> PyResult<Py<PyArray2<f64>>> {
         let mat = extract_feature_matrix(x)?;
         let (probs, n_classes) = with_col_slices(&mat, |cols| {

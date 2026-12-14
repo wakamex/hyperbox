@@ -7,7 +7,7 @@ permissions:
   contents: read
 
 jobs:
-  validate:
+  rust:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -15,4 +15,73 @@ jobs:
           persist-credentials: false
       - run: cargo test --release --locked
       - run: cargo test --release --locked --all-features
+      - run: cargo doc --no-deps --all-features
       - run: cargo package --locked
+
+  python:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+
+      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+
+      - name: Build wheel and sdist
+        uses: PyO3/maturin-action@3e2bdf6ba6453a61e649744019b8a2d906c7eb38 # v1.51.0
+        with:
+          command: build
+          args: --release --sdist --out dist --manifest-path python/Cargo.toml --locked
+
+      - name: Verify wheel license files and run full Python test suite
+        run: |
+          python3 - <<'PY'
+          import glob, zipfile
+          whls = glob.glob("dist/*.whl")
+          assert len(whls) == 1, whls
+          with zipfile.ZipFile(whls[0]) as zf:
+              names = zf.namelist()
+          assert any(n.endswith("licenses/LICENSE") for n in names), names
+          assert any(n.endswith("THIRD_PARTY_LICENSES.txt") for n in names), names
+          PY
+          uv venv .venv313 --python 3.13
+          uv pip install --python .venv313/bin/python dist/*.whl
+          uv pip install --python .venv313/bin/python scikit-learn pandas polars pyarrow
+          .venv313/bin/python -m unittest discover -s python/tests -v
+
+      - name: Smoke-test abi3 wheel on Python 3.10
+        run: |
+          uv venv .venv310 --python 3.10
+          uv pip install --python .venv310/bin/python dist/*.whl
+          .venv310/bin/python -m unittest discover -s python/tests -v
+
+      - name: Verify sdist builds and includes tests
+        run: |
+          python3 - <<'PY'
+          import glob, tarfile
+          sdists = glob.glob("dist/*.tar.gz")
+          assert len(sdists) == 1, sdists
+          with tarfile.open(sdists[0], "r:gz") as tf:
+              names = tf.getnames()
+          assert any("tests/test_hyperbox.py" in n for n in names), names
+          assert any(n.endswith("/LICENSE") for n in names), names
+          PY
+          mkdir sdist-check
+          tar -xzf dist/*.tar.gz -C sdist-check --strip-components=1
+          uv venv .venv-sdist --python 3.13
+          uv pip install --python .venv-sdist/bin/python maturin
+          .venv-sdist/bin/maturin build --release --out sdist-dist --manifest-path sdist-check/Cargo.toml --locked
+
+  validate:
+    name: validate
+    if: always()
+    needs: [rust, python]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: wakamex/release-actions/validate-gate@stable
+        with:
+          needs: ${{ toJSON(needs) }}

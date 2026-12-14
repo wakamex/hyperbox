@@ -1,0 +1,50 @@
+Third-party Rust crates compiled into hyperbox-gbdt:
+
+- autocfg 1.5.2 (Apache-2.0 OR MIT) - https://github.com/cuviper/autocfg
+- cfg-if 1.0.5 (MIT OR Apache-2.0) - https://github.com/rust-lang/cfg-if
+- crossbeam-deque 0.8.8 (MIT OR Apache-2.0) - https://github.com/crossbeam-rs/crossbeam
+- crossbeam-epoch 0.9.21 (MIT OR Apache-2.0) - https://github.com/crossbeam-rs/crossbeam
+- crossbeam-utils 0.8.23 (MIT OR Apache-2.0) - https://github.com/crossbeam-rs/crossbeam
+- either 1.19.0 (MIT OR Apache-2.0) - https://github.com/rayon-rs/either
+- heck 0.5.0 (MIT OR Apache-2.0) - https://github.com/withoutboats/heck
+- indoc 2.0.8 (MIT OR Apache-2.0) - https://github.com/dtolnay/indoc
+- itoa 1.0.19 (MIT OR Apache-2.0) - https://github.com/dtolnay/itoa
+- libc 0.2.191 (MIT OR Apache-2.0) - https://github.com/rust-lang/libc
+- matrixmultiply 0.3.11 (MIT/Apache-2.0) - https://github.com/bluss/matrixmultiply/
+- memchr 2.8.4 (Unlicense OR MIT) - https://github.com/BurntSushi/memchr
+- memoffset 0.9.1 (MIT) - https://github.com/Gilnaa/memoffset
+- ndarray 0.16.1 (MIT OR Apache-2.0) - https://github.com/rust-ndarray/ndarray
+- num-complex 0.4.6 (MIT OR Apache-2.0) - https://github.com/rust-num/num-complex
+- num-integer 0.1.47 (MIT OR Apache-2.0) - https://github.com/rust-num/num-integer
+- num-traits 0.2.19 (MIT OR Apache-2.0) - https://github.com/rust-num/num-traits
+- numpy 0.24.0 (BSD-2-Clause) - https://github.com/PyO3/rust-numpy
+- once_cell 1.21.4 (MIT OR Apache-2.0) - https://github.com/matklad/once_cell
+- portable-atomic 1.15.0 (Apache-2.0 OR MIT) - https://github.com/taiki-e/portable-atomic
+- portable-atomic-util 0.2.8 (Apache-2.0 OR MIT) - https://github.com/taiki-e/portable-atomic-util
+- proc-macro2 1.0.107 (MIT OR Apache-2.0) - https://github.com/dtolnay/proc-macro2
+- pyo3 0.24.2 (MIT OR Apache-2.0) - https://github.com/pyo3/pyo3
+- pyo3-build-config 0.24.2 (MIT OR Apache-2.0) - https://github.com/pyo3/pyo3
+- pyo3-ffi 0.24.2 (MIT OR Apache-2.0) - https://github.com/pyo3/pyo3
+- pyo3-macros 0.24.2 (MIT OR Apache-2.0) - https://github.com/pyo3/pyo3
+- pyo3-macros-backend 0.24.2 (MIT OR Apache-2.0) - https://github.com/pyo3/pyo3
+- quote 1.0.47 (MIT OR Apache-2.0) - https://github.com/dtolnay/quote
+- rawpointer 0.2.1 (MIT/Apache-2.0) - https://github.com/bluss/rawpointer/
+- rayon 1.12.0 (MIT OR Apache-2.0) - https://github.com/rayon-rs/rayon
+- rayon-core 1.13.0 (MIT OR Apache-2.0) - https://github.com/rayon-rs/rayon
+- rustc-hash 2.1.4 (Apache-2.0 OR MIT) - https://github.com/rust-lang/rustc-hash
+- rustversion 1.0.23 (MIT OR Apache-2.0) - https://github.com/dtolnay/rustversion
+- serde 1.0.230 (MIT OR Apache-2.0) - https://github.com/serde-rs/serde
+- serde_core 1.0.230 (MIT OR Apache-2.0) - https://github.com/serde-rs/serde
+- serde_derive 1.0.230 (MIT OR Apache-2.0) - https://github.com/serde-rs/serde
+- serde_json 1.0.157 (MIT OR Apache-2.0) - https://github.com/serde-rs/json
+- syn 2.0.119 (MIT OR Apache-2.0) - https://github.com/dtolnay/syn
+- syn 3.0.10 (MIT OR Apache-2.0) - https://github.com/dtolnay/syn
+- target-lexicon 0.13.6 (Apache-2.0 WITH LLVM-exception) - https://github.com/bytecodealliance/target-lexicon
+- unicode-ident 1.0.27 ((MIT OR Apache-2.0) AND Unicode-3.0) - https://github.com/dtolnay/unicode-ident
+- unindent 0.2.4 (MIT OR Apache-2.0) - https://github.com/dtolnay/indoc
+- zmij 1.0.23 (MIT) - https://github.com/dtolnay/zmij
+
+The hyperbox-gbdt wheels bundle compiled code from the crates listed above.
+Most crates are dual-licensed under MIT or Apache-2.0; numpy is BSD-2-Clause;
+byteorder and memchr are Unlicense OR MIT; target-lexicon is Apache-2.0 WITH LLVM-exception;
+unicode-ident is (MIT OR Apache-2.0) AND Unicode-3.0.

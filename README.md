@@ -1,12 +1,12 @@
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/hyperbox-banner-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="assets/hyperbox-banner-light.svg">
-    <img alt="hyperbox - Gradient-boosted trees in pure Rust. No tuning required." src="assets/hyperbox-banner-dark.svg" width="680">
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/wakamex/hyperbox/main/assets/hyperbox-banner-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/wakamex/hyperbox/main/assets/hyperbox-banner-light.svg">
+    <img alt="hyperbox - Gradient-boosted trees in pure Rust. No tuning required." src="https://raw.githubusercontent.com/wakamex/hyperbox/main/assets/hyperbox-banner-dark.svg" width="680">
   </picture>
 </p>
 
-hyperbox is a pure-Rust, CPU Gradient-Boosted Decision Tree (GBDT) library with zero C++ dependencies, fold-shared quantization, and built-in multi-chain automatic ensembling (`AutoMode::{Fast, Standard, Best}`). It ships both a native Rust crate (with only [Rayon](https://github.com/rayon-rs/rayon) required by default) and scikit-learn-compatible Python bindings.
+hyperbox is a pure-Rust, CPU Gradient-Boosted Decision Tree (GBDT) library with zero C++ dependencies, fold-shared quantization, and built-in multi-chain automatic ensembling (`AutoMode::{Fast, Standard, Best}`). It ships both a native Rust crate (`hyperbox`, with only [Rayon](https://github.com/rayon-rs/rayon) required by default) and scikit-learn-compatible Python bindings (`hyperbox-gbdt` on PyPI).
 
 ## Motivation
 
@@ -28,9 +28,17 @@ Enable optional versioned JSON serialization (`to_json` / `from_json`) with the 
 cargo add hyperbox --features serde
 ```
 
-### Python (`hyperbox-gbdt`, from source)
+### Python (`hyperbox-gbdt`)
 
-Python bindings (requires Python 3.10+ and Rust 1.85+) live in `python/` and build with [PyO3](https://pyo3.rs/) and [maturin](https://www.maturin.rs/):
+Install precompiled wheels (Python 3.10+, requires [NumPy](https://numpy.org/)):
+
+```sh
+pip install hyperbox-gbdt
+```
+
+Optional integrations work out of the box when [scikit-learn](https://scikit-learn.org/), [pandas](https://pandas.pydata.org/), [Polars](https://pola.rs/), or [PyArrow](https://arrow.apache.org/docs/python/) are installed.
+
+To build from source instead (requires Rust 1.85+, [PyO3](https://pyo3.rs/), and [maturin](https://www.maturin.rs/)):
 
 ```sh
 cd python
@@ -39,8 +47,6 @@ uv pip install --python .venv/bin/python maturin numpy
 .venv/bin/maturin develop --release
 ```
 
-Optional integrations work out of the box when [scikit-learn](https://scikit-learn.org/), [pandas](https://pandas.pydata.org/), [Polars](https://pola.rs/), or [PyArrow](https://arrow.apache.org/docs/python/) are installed alongside [NumPy](https://numpy.org/).
-
 ## Quick usage
 
 ### Python (`hyperbox-gbdt`: scikit-learn, pandas, Polars)
@@ -48,10 +54,9 @@ Optional integrations work out of the box when [scikit-learn](https://scikit-lea
 `HyperboxRegressor` and `HyperboxClassifier` accept NumPy arrays, pandas DataFrames, Polars DataFrames, and PyArrow tables. String, categorical, and object columns are auto-detected as categorical (with unseen categories at predict time mapped to missing), `bool` columns are treated as numeric `0.0/1.0`, `NaN` values are supported natively, and integer-coded categoricals can be declared with `cat_features`.
 
 ```python
-import pandas as pd
-from hyperbox_gbdt import HyperboxClassifier, HyperboxRegressor
+from hyperbox_gbdt import HyperboxClassifier
 
-clf = HyperboxClassifier(mode="standard", n_folds=5, cat_features=["zip_code"], n_jobs=8)
+clf = HyperboxClassifier(mode="standard", n_folds=5, cat_features=["zip_code"], n_jobs=-1)
 clf.fit(X_train, y_train, groups=fold_groups, sample_weight=weights)
 
 oof_proba = clf.oof_              # out-of-fold predictions (n_samples,) or (n_samples, n_classes)
@@ -104,7 +109,7 @@ Evaluated once on 24 [OpenML](https://www.openml.org/) tasks disjoint from [TabA
 
 hyperbox's multi-chain portfolios (`AutoMode::{Fast, Standard, Best}`) were developed on the 51-task TabArena v0.1 suite (13 regression, 30 binary classification, and 8 multiclass classification tasks). To project onto the Dec 2, 2026 TabArena leaderboard (which adds newer baselines and scales RandomForest default to 1,000 Elo), each preset was run across all 51 fold-0 tasks on 4 cores / 8 threads (`CLOCK_PROCESS_CPUTIME_ID / 8`), anchor-calibrated linearly against shared TabArena baselines, and scaled by 2.82x to match AWS 8-vCPU CatBoost timings on the same tasks.
 
-![hyperbox TabArena CPU-only inference and training efficient frontiers](assets/hyperbox-frontier.png)
+![hyperbox TabArena CPU-only inference and training efficient frontiers](https://raw.githubusercontent.com/wakamex/hyperbox/main/assets/hyperbox-frontier.png)
 
 | Preset | Local 85-method Elo | Estimated Dec 2 Elo | 4c/8t CPU infer median (bin / mc / reg) | AWS-calibrated infer | 4c/8t CPU train median | AWS-calibrated train |
 | --- | ---: | ---: | --- | ---: | ---: | ---: |
@@ -117,7 +122,7 @@ On the full 51-task TabArena v0.1 all-fold evaluation (816 splits, untouched fol
 ## Engine capabilities
 
 <p align="center">
-  <img src="assets/hyperbox-loop.webp" alt="hyperbox 3D and multi-dimensional ensemble loop" width="260">
+  <img src="https://raw.githubusercontent.com/wakamex/hyperbox/main/assets/hyperbox-loop.webp" alt="hyperbox 3D and multi-dimensional ensemble loop" width="260">
 </p>
 
 - Column-major quantized histogram engine (`src/engine.rs`): 255-bin `u8` quantile quantization (`0..=254`, `255` = missing) with Rayon parallelism, sibling histogram subtraction, compact per-tree `LeafStore` representation, and tiled prediction.
@@ -136,7 +141,7 @@ On the full 51-task TabArena v0.1 all-fold evaluation (816 splits, untouched fol
 
 - CPU-only: there is no GPU backend, and very high-dimensional continuous smooth tasks or pretrained foundation-model regimes can favor GPU neural networks or TFMs.
 - Tabular numeric and encoded categorical inputs: text, images, and raw sequence modalities must be featurized externally before calling `hyperbox`.
-- `AutoMode::Best` fits 12 to 17 diverse chains per fold across 5 folds, which takes noticeably more wall time and memory than `AutoMode::Standard` or `AutoMode::Fast`.
+- `AutoMode::Best` fits 12 to 17 diverse chains per fold (default `n_folds = 8`, 5 folds in the TabArena runs above), which takes noticeably more wall time and memory than `AutoMode::Standard` or `AutoMode::Fast`.
 
 ## Repository layout
 

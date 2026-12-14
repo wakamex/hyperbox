@@ -9,21 +9,24 @@ description = "Pure-Rust CPU gradient-boosted decision trees with zero-HPO auto-
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
+license-files = ["licenses/LICENSE", "licenses/THIRD_PARTY_LICENSES.txt"]
 dependencies = ["numpy>=1.24"]
 keywords = ["gbdt", "gradient-boosting", "machine-learning", "tabular", "rust"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Science/Research",
-    "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
     "Programming Language :: Rust",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
 
 [project.urls]
+Homepage = "https://github.com/wakamex/hyperbox"
 Repository = "https://github.com/wakamex/hyperbox"
+Issues = "https://github.com/wakamex/hyperbox/issues"
 
 [tool.maturin]
 module-name = "hyperbox_gbdt._hyperbox"
 python-source = "."
 features = ["pyo3/extension-module"]
+include = ["tests/**/*", "licenses/**/*"]
