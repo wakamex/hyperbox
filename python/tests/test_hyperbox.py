@@ -7,7 +7,7 @@ import unittest
 
 import numpy as np
 
-from hyperbox import HyperboxClassifier, HyperboxRegressor
+from hyperbox_gbdt import HyperboxClassifier, HyperboxRegressor
 
 try:
     import sklearn  # noqa: F401

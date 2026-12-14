@@ -308,7 +308,7 @@ impl PyAutoModel {
     fn __reduce__<'py>(&self, py: Python<'py>) -> PyResult<(Py<PyAny>, (Py<PyBytes>,))> {
         let raw = serde_json::to_vec(&self.inner)
             .map_err(|e| PyRuntimeError::new_err(format!("pickle encode failed: {e}")))?;
-        let unpickler = py.import("hyperbox._hyperbox")?.getattr("_unpickle_auto_model")?;
+        let unpickler = py.import("hyperbox_gbdt._hyperbox")?.getattr("_unpickle_auto_model")?;
         Ok((unpickler.unbind(), (PyBytes::new(py, &raw).unbind(),)))
     }
 

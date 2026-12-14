@@ -28,7 +28,7 @@ Enable optional versioned JSON serialization (`to_json` / `from_json`) with the 
 cargo add hyperbox --features serde
 ```
 
-### Python (from source)
+### Python (`hyperbox-gbdt`, from source)
 
 Python bindings (requires Python 3.10+ and Rust 1.85+) live in `python/` and build with [PyO3](https://pyo3.rs/) and [maturin](https://www.maturin.rs/):
 
@@ -43,13 +43,13 @@ Optional integrations work out of the box when [scikit-learn](https://scikit-lea
 
 ## Quick usage
 
-### Python (scikit-learn, pandas, Polars)
+### Python (`hyperbox-gbdt`: scikit-learn, pandas, Polars)
 
 `HyperboxRegressor` and `HyperboxClassifier` accept NumPy arrays, pandas DataFrames, Polars DataFrames, and PyArrow tables. String, categorical, and object columns are auto-detected as categorical (with unseen categories at predict time mapped to missing), `bool` columns are treated as numeric `0.0/1.0`, `NaN` values are supported natively, and integer-coded categoricals can be declared with `cat_features`.
 
 ```python
 import pandas as pd
-from hyperbox import HyperboxClassifier, HyperboxRegressor
+from hyperbox_gbdt import HyperboxClassifier, HyperboxRegressor
 
 clf = HyperboxClassifier(mode="standard", n_folds=5, cat_features=["zip_code"], n_jobs=8)
 clf.fit(X_train, y_train, groups=fold_groups, sample_weight=weights)

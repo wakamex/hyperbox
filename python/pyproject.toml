@@ -3,7 +3,7 @@ requires = ["maturin>=1.7,<2.0"]
 build-backend = "maturin"
 
 [project]
-name = "hyperbox"
+name = "hyperbox-gbdt"
 version = "0.1.0"
 description = "Pure-Rust CPU gradient-boosted decision trees with zero-HPO auto-ensembling"
 readme = "README.md"
@@ -24,6 +24,6 @@ classifiers = [
 Repository = "https://github.com/wakamex/hyperbox"
 
 [tool.maturin]
-module-name = "hyperbox._hyperbox"
+module-name = "hyperbox_gbdt._hyperbox"
 python-source = "."
 features = ["pyo3/extension-module"]

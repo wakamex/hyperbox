@@ -1,6 +1,6 @@
-# hyperbox (Python)
+# hyperbox-gbdt
 
-Python bindings for hyperbox, a pure-Rust CPU Gradient-Boosted Decision Tree (GBDT) library with fold-shared quantization and zero-Hyperparameter-Optimization (HPO) multi-chain automatic ensembling. Built with [PyO3](https://pyo3.rs/) and [maturin](https://www.maturin.rs/) with zero C++ dependencies.
+Python bindings for [hyperbox](https://github.com/wakamex/hyperbox), a pure-Rust CPU Gradient-Boosted Decision Tree (GBDT) library with fold-shared quantization and zero-Hyperparameter-Optimization (HPO) multi-chain automatic ensembling. Built with [PyO3](https://pyo3.rs/) and [maturin](https://www.maturin.rs/) with zero C++ dependencies.
 
 ## Installation (from source)
 
@@ -21,7 +21,7 @@ Install optional libraries as needed ([NumPy](https://numpy.org/) is the only re
 ## Quickstart
 
 ```python
-from hyperbox import HyperboxClassifier, HyperboxRegressor
+from hyperbox_gbdt import HyperboxClassifier, HyperboxRegressor
 
 reg = HyperboxRegressor(mode="standard", n_folds=5, loss="auto", random_state=42, n_jobs=8)
 reg.fit(X_train, y_train, groups=groups, sample_weight=sample_weight)
