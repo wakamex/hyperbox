@@ -5,13 +5,13 @@
 //! crate root. The earlier soft-split oblivious tree prototype lives in [`soft`].
 
 pub mod auto;
+mod engine;
 pub mod elo;
 pub mod entity;
 pub mod smooth;
 pub mod soft;
-mod vgbt;
 
-pub use vgbt::*;
+pub use engine::*;
 
 /// Current serialized artifact format version for `AutoModel`, `Model`, `TailExtrapolatedModel`, and `Binner`.
 pub const ARTIFACT_FORMAT_VERSION: u32 = 2;

@@ -122,7 +122,7 @@ On the full 51-task TabArena v0.1 all-fold evaluation (816 splits, untouched fol
   <img src="assets/hyperbox-loop.webp" alt="hyperbox 3D and multi-dimensional ensemble loop" width="260">
 </p>
 
-- Column-major quantized histogram engine (`src/vgbt.rs`): 255-bin `u8` quantile quantization (`0..=254`, `255` = missing) with Rayon parallelism, sibling histogram subtraction, compact per-tree `LeafStore` representation, and tiled prediction.
+- Column-major quantized histogram engine (`src/engine.rs`): 255-bin `u8` quantile quantization (`0..=254`, `255` = missing) with Rayon parallelism, sibling histogram subtraction, compact per-tree `LeafStore` representation, and tiled prediction.
 - Unified tree topologies and multi-output layouts: leaf-wise (`TreeType::LeafWise`) and oblivious (`TreeType::Oblivious`) trees in the same engine, shared-split vector-leaf trees (`Loss::MultiL2` with missing-target `NaN` masking, `Loss::Softmax`, `Loss::Ordinal`, `Loss::OrdinalWeighted`, `Loss::HlGauss`), and `K` independent per-class scalar softmax trees (`Config::per_class_trees`) for multiclass classification.
 - Hardened branch-feature linear leaves (`Config::linear_safe`, enabled by default): exact training-support clamping `[lo, hi]`, non-missing leaf centering, degenerate feature dropping, Mallows leverage damping when max leverage exceeds 0.5, and non-L2 Hessian-mass, logit-step, zero-sum multiclass, and proportional-odds guards.
 - Histogram-native linear-aware split gains: O(1)-per-bin 1D `SplitGainMode::PiecewiseLinear` and closed-form 3x3 arrow-system `SplitGainMode::ContinuousHinge` split scoring computed directly from existing node histograms with zero prediction overhead.
@@ -143,7 +143,7 @@ On the full 51-task TabArena v0.1 all-fold evaluation (816 splits, untouched fol
 ## Repository layout
 
 - `src/lib.rs`: crate root re-exporting core engine types, `VgbtError` / `HyperboxError`, `ARTIFACT_FORMAT_VERSION`, plus modules `auto`, `elo`, `entity`, `smooth`, and `soft`.
-- `src/vgbt.rs`: core histogram GBDT engine, `LeafStore`, losses (including `Loss::MultiL2`), split gain modes, linear leaves, categoricals, and distributional/GPD heads.
+- `src/engine.rs`: core histogram GBDT engine, `LeafStore`, losses (including `Loss::MultiL2`), split gain modes, linear leaves, categoricals, and distributional/GPD heads.
 - `src/smooth.rs`: global smooth `F_0` models (`SplineGamModel`, `RidgeModel`, `LogisticRidgeModel`, `SoftmaxRidgeModel`).
 - `src/auto.rs`: `AutoModel`, `AutoMode::{Fast, Standard, Best}`, `RegressionLoss::{Auto, L2, PseudoHuber}`, fold-shared multi-chain portfolios, FISTA QP and Caruana OOF blending, grouped/custom/weighted K-fold CV, `compile(&mut self)`, `fit_summary_json()`, and high-cardinality binary OTE + frequency encoder.
 - `src/entity.rs`: opt-in `EntityStoreModel`, `EntityConfig`, and `EntityStoreMode::{AdditiveOnly, Step0ThinDrop}` for zero-retrain `O(k)` entity cold-start, drift updates, and `O(1)` eviction.

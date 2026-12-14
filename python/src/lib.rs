@@ -1,4 +1,4 @@
-use hyperbox::VgbtError;
+use hyperbox::HyperboxError;
 use hyperbox::auto::{
     AutoConfig, AutoFitOptions, AutoMode, AutoModel, BinaryMetric, RegressionLoss, Task,
 };
@@ -10,7 +10,7 @@ use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 
-fn map_vgbt_err(err: VgbtError) -> PyErr {
+fn map_hyperbox_err(err: HyperboxError) -> PyErr {
     PyValueError::new_err(err.to_string())
 }
 
@@ -247,7 +247,7 @@ impl PyAutoModel {
         let fit_out = with_col_slices(&mat, |cols| {
             py.allow_threads(|| with_n_jobs(n_jobs, || AutoModel::fit_with_cols(cols, &is_cat, y_slice, opts, &cfg)))
         })?
-        .map_err(map_vgbt_err)?;
+        .map_err(map_hyperbox_err)?;
 
         let oof_arr = fit_out.oof.into_pyarray(py).unbind();
         let cov_arr = fit_out.oof_covered.into_pyarray(py).unbind();
@@ -265,7 +265,7 @@ impl PyAutoModel {
         let preds = with_col_slices(&mat, |cols| {
             py.allow_threads(|| with_n_jobs(n_jobs, || self.inner.predict_cols(cols)))
         })?
-        .map_err(map_vgbt_err)?;
+        .map_err(map_hyperbox_err)?;
         Ok(preds.into_pyarray(py).unbind())
     }
 
@@ -280,7 +280,7 @@ impl PyAutoModel {
         let (probs, n_classes) = with_col_slices(&mat, |cols| {
             py.allow_threads(|| with_n_jobs(n_jobs, || self.inner.predict_proba_cols(cols)))
         })?
-        .map_err(map_vgbt_err)?;
+        .map_err(map_hyperbox_err)?;
         let n_rows = if n_classes > 0 { probs.len() / n_classes } else { 0 };
         let arr2 = ndarray_from_row_major(py, probs, n_rows, n_classes)?;
         Ok(arr2)
