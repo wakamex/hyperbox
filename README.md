@@ -91,9 +91,7 @@ let (grouped_model, oof, oof_covered) = (out.model, out.oof, out.oof_covered);
 
 ## Held-out external benchmark (24 untouched OpenML tasks)
 
-To test generalization without selection bias from [TabArena](https://github.com/autogluon/tabarena), hyperbox was evaluated once on a pre-registered 24-task [OpenML](https://www.openml.org/) holdout suite disjoint from TabArena v0.1 (16 OpenML-CC18 classification tasks with `n <= 10,000` and 8 OpenML-CTR23 regression tasks, deterministic 5-fold Cross-Validation (CV), zero external HPO or peeking). Metrics match TabArena (`1 - ROC-AUC` for binary classification, multi-class log-loss for multiclass, Root Mean Squared Error (RMSE) for regression; log-ratio skill is `ln(max(err_ref, 1e-5) / max(err_cand, 1e-5))`, positive favors hyperbox).
-
-On this untouched suite, `AutoMode::Standard` beat default CPU [CatBoost](https://catboost.ai/) 1.2.10 on 20/24 tasks (+0.1881 mean / +0.1165 median log-ratio skill), and `AutoMode::Fast` beat default CatBoost on 20/24 tasks (+0.1610 mean / +0.1155 median) in roughly equal CPU wall time (1,148 s vs 1,034 s). These external baselines are single default CPU CatBoost models, not multi-hour tuned ensembles.
+Evaluated once on 24 [OpenML](https://www.openml.org/) tasks disjoint from [TabArena](https://github.com/autogluon/tabarena) (16 classification, 8 regression, 5-fold CV, zero HPO), both `AutoMode::Standard` and `AutoMode::Fast` beat single default CPU [CatBoost](https://catboost.ai/) 1.2.10 on 20/24 tasks (positive log-ratio skill favors hyperbox).
 
 | Slice | Standard vs CatBoost default (wins) | Standard vs CatBoost default (mean / median skill) | Fast vs CatBoost default (wins) | Wall time (CatBoost / Fast / Standard) |
 | --- | --- | --- | --- | --- |
