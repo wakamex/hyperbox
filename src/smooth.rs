@@ -1482,7 +1482,12 @@ impl RidgeModel {
     }
 
     pub fn predict(&self, cols: &[Vec<f64>]) -> Vec<f64> {
-        let n = cols.first().map_or(0, Vec::len);
+        let slices: Vec<&[f64]> = cols.iter().map(Vec::as_slice).collect();
+        self.predict_cols(&slices)
+    }
+
+    pub fn predict_cols(&self, cols: &[&[f64]]) -> Vec<f64> {
+        let n = cols.first().map_or(0, |c| c.len());
         let mut out = vec![self.intercept; n];
         for (t, &j) in self.feat_idx.iter().enumerate() {
             let w = self.coef[t];
@@ -1845,7 +1850,12 @@ impl SplineGamModel {
     }
 
     pub fn predict(&self, cols: &[Vec<f64>]) -> Vec<f64> {
-        let n = cols.first().map_or(0, Vec::len);
+        let slices: Vec<&[f64]> = cols.iter().map(Vec::as_slice).collect();
+        self.predict_cols(&slices)
+    }
+
+    pub fn predict_cols(&self, cols: &[&[f64]]) -> Vec<f64> {
+        let n = cols.first().map_or(0, |c| c.len());
         let mut out = vec![self.intercept; n];
         for (j, knots, w) in &self.terms {
             let m = knots.len();
@@ -2146,7 +2156,12 @@ impl LogisticRidgeModel {
     }
 
     pub fn predict_logits(&self, cols: &[Vec<f64>]) -> Vec<f64> {
-        let n = cols.first().map_or(0, Vec::len);
+        let slices: Vec<&[f64]> = cols.iter().map(Vec::as_slice).collect();
+        self.predict_logits_cols(&slices)
+    }
+
+    pub fn predict_logits_cols(&self, cols: &[&[f64]]) -> Vec<f64> {
+        let n = cols.first().map_or(0, |c| c.len());
         let mut delta = vec![0.0; n];
         let n_num = self.feat_idx.len();
         for (t, &j) in self.feat_idx.iter().enumerate() {
@@ -2540,7 +2555,12 @@ impl SoftmaxRidgeModel {
     }
 
     pub fn predict_logits(&self, cols: &[Vec<f64>]) -> Vec<f64> {
-        let n = cols.first().map_or(0, Vec::len);
+        let slices: Vec<&[f64]> = cols.iter().map(Vec::as_slice).collect();
+        self.predict_logits_cols(&slices)
+    }
+
+    pub fn predict_logits_cols(&self, cols: &[&[f64]]) -> Vec<f64> {
+        let n = cols.first().map_or(0, |c| c.len());
         let k = self.n_classes;
         let p = self.specs.len();
         let mut delta = vec![0.0; n * k];

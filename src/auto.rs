@@ -393,7 +393,7 @@ struct HighCardOteEncoder {
 }
 
 impl HighCardOteEncoder {
-    fn detect_high_card_mask(x: &[Vec<f64>], is_cat: &[bool]) -> Vec<bool> {
+    fn detect_high_card_mask(x: &[&[f64]], is_cat: &[bool]) -> Vec<bool> {
         let mut high_mask = vec![false; is_cat.len()];
         for (j, &cat) in is_cat.iter().enumerate() {
             if !cat {
@@ -524,16 +524,15 @@ impl HighCardOteEncoder {
         )
     }
 
-    fn transform(&self, x: &[Vec<f64>]) -> Vec<Vec<f64>> {
+    fn transform_cols<'a>(&self, x: &[&'a [f64]]) -> Vec<std::borrow::Cow<'a, [f64]>> {
         let mut out = Vec::with_capacity(x.len() + self.cols.len());
         let _ = self.m_smooth;
         let mut pos = 0usize;
-        for j in 0..x.len() {
+        for (j, &col) in x.iter().enumerate() {
             if pos < self.cols.len() && self.cols[pos].0 == j {
                 let map = &self.cols[pos].1;
                 pos += 1;
-                let col = &x[j];
-                out.push(
+                out.push(std::borrow::Cow::Owned(
                     col.iter()
                         .map(|&v| {
                             if !v.is_finite() {
@@ -543,14 +542,14 @@ impl HighCardOteEncoder {
                             }
                         })
                         .collect(),
-                );
-                out.push(
+                ));
+                out.push(std::borrow::Cow::Owned(
                     col.iter()
                         .map(|&v| if !v.is_finite() { 0.0 } else { map.get(&canonical_bits(v)).map_or(0.0, |x| x.1) })
                         .collect(),
-                );
+                ));
             } else {
-                out.push(x[j].clone());
+                out.push(std::borrow::Cow::Borrowed(col));
             }
         }
         out
@@ -712,7 +711,7 @@ impl AutoModel {
     }
 }
 
-fn slice_cols(cols: &[Vec<f64>], idx: &[usize]) -> Vec<Vec<f64>> {
+fn slice_cols(cols: &[&[f64]], idx: &[usize]) -> Vec<Vec<f64>> {
     cols.iter().map(|c| idx.iter().map(|&i| c[i]).collect()).collect()
 }
 
@@ -837,7 +836,7 @@ pub fn make_grouped_folds(
 }
 
 fn validate_train_inputs(
-    x_tr: &[Vec<f64>],
+    x_tr: &[&[f64]],
     is_cat: &[bool],
     y_tr: &[f64],
     groups: Option<&[u64]>,
@@ -1022,7 +1021,7 @@ fn validate_fit_options(
     Ok(oof_covered)
 }
 
-fn validate_predict_inputs(x: &[Vec<f64>], expected_k: usize) -> Result<usize, VgbtError> {
+fn validate_predict_inputs(x: &[&[f64]], expected_k: usize) -> Result<usize, VgbtError> {
     if x.len() != expected_k {
         return Err(VgbtError::DimensionMismatch {
             context: "predict feature count",
@@ -1030,7 +1029,7 @@ fn validate_predict_inputs(x: &[Vec<f64>], expected_k: usize) -> Result<usize, V
             got: x.len(),
         });
     }
-    let n = x.first().map_or(0, Vec::len);
+    let n = x.first().map_or(0, |c| c.len());
     for col in x.iter().skip(1) {
         if col.len() != n {
             return Err(VgbtError::DimensionMismatch {
@@ -3535,7 +3534,18 @@ impl AutoModel {
         y_tr: &[f64],
         cfg: &AutoConfig,
     ) -> Result<AutoModel, VgbtError> {
-        Ok(Self::fit_with(x_tr, is_cat, y_tr, AutoFitOptions::default(), cfg)?.model)
+        let slices: Vec<&[f64]> = x_tr.iter().map(Vec::as_slice).collect();
+        Self::fit_cols(&slices, is_cat, y_tr, cfg)
+    }
+
+    /// Zero-copy column-slice variant of [`AutoModel::fit`].
+    pub fn fit_cols(
+        x_tr: &[&[f64]],
+        is_cat: &[bool],
+        y_tr: &[f64],
+        cfg: &AutoConfig,
+    ) -> Result<AutoModel, VgbtError> {
+        Ok(Self::fit_with_cols(x_tr, is_cat, y_tr, AutoFitOptions::default(), cfg)?.model)
     }
 
     /// Fit an `AutoModel` with optional `groups`, `sample_weight`, and custom validation `folds`
@@ -3543,6 +3553,18 @@ impl AutoModel {
     /// uncovered rows store `0.0` in `oof` and are excluded from OOF stacking and `oof_error`.
     pub fn fit_with(
         x_tr: &[Vec<f64>],
+        is_cat: &[bool],
+        y_tr: &[f64],
+        opts: AutoFitOptions<'_>,
+        cfg: &AutoConfig,
+    ) -> Result<AutoFitOutput, VgbtError> {
+        let slices: Vec<&[f64]> = x_tr.iter().map(Vec::as_slice).collect();
+        Self::fit_with_cols(&slices, is_cat, y_tr, opts, cfg)
+    }
+
+    /// Zero-copy column-slice variant of [`AutoModel::fit_with`].
+    pub fn fit_with_cols(
+        x_tr: &[&[f64]],
         is_cat: &[bool],
         y_tr: &[f64],
         opts: AutoFitOptions<'_>,
@@ -4538,17 +4560,20 @@ impl AutoModel {
                     return;
                 }
                 let x_va = slice_cols(x_tr, va_idx);
-                let x_va_use_owned;
-                let x_va_use: &[Vec<f64>] = if let Some(ref enc) = *ote {
-                    x_va_use_owned = enc.transform(&x_va);
-                    &x_va_use_owned
+                let x_va_slices: Vec<&[f64]> = x_va.iter().map(Vec::as_slice).collect();
+                let x_va_cows;
+                let x_va_slices_owned: Vec<&[f64]>;
+                let x_va_use: &[&[f64]] = if let Some(ref enc) = *ote {
+                    x_va_cows = enc.transform_cols(&x_va_slices);
+                    x_va_slices_owned = x_va_cows.iter().map(|c| c.as_ref()).collect();
+                    &x_va_slices_owned
                 } else {
-                    &x_va
+                    &x_va_slices
                 };
-                let d_va = binner.apply_predict(x_va_use, None, None);
-                let gam_p = gam.as_ref().map(|g| g.predict(x_va_use));
-                let rg_p = ridge.as_ref().map(|r| r.predict(x_va_use));
-                let hrg_p = hridge.as_ref().map(|r| r.predict(x_va_use));
+                let d_va = binner.apply_predict_cols(x_va_use, None, None);
+                let gam_p = gam.as_ref().map(|g| g.predict_cols(x_va_use));
+                let rg_p = ridge.as_ref().map(|r| r.predict_cols(x_va_use));
+                let hrg_p = hridge.as_ref().map(|r| r.predict_cols(x_va_use));
                 for ci in 0..m_cnt {
                     if let Some(cap) = r_caps_ref[ci] {
                         if models[ci].1.base.trees.len() > cap {
@@ -4876,6 +4901,12 @@ impl AutoModel {
 
     /// Predict scalar values (regression expectation, binary `P(y = 1 | x)`, or multiclass argmax).
     pub fn predict(&self, x: &[Vec<f64>]) -> Result<Vec<f64>, VgbtError> {
+        let slices: Vec<&[f64]> = x.iter().map(Vec::as_slice).collect();
+        self.predict_cols(&slices)
+    }
+
+    /// Zero-copy column-slice variant of [`AutoModel::predict`].
+    pub fn predict_cols(&self, x: &[&[f64]]) -> Result<Vec<f64>, VgbtError> {
         let expected_k = if self.profile.k > 0 {
             self.profile.k
         } else {
@@ -4923,18 +4954,20 @@ impl AutoModel {
                     .folds
                     .par_iter()
                     .map(|fg| {
-                        let x_use_owned;
-                        let x_use: &[Vec<f64>] = if let Some(ref ote) = fg.ote {
-                            x_use_owned = ote.transform(x);
-                            &x_use_owned
+                        let x_cows;
+                        let x_slices_owned: Vec<&[f64]>;
+                        let x_use: &[&[f64]] = if let Some(ref ote) = fg.ote {
+                            x_cows = ote.transform_cols(x);
+                            x_slices_owned = x_cows.iter().map(|c| c.as_ref()).collect();
+                            &x_slices_owned
                         } else {
                             x
                         };
-                        let d = fg.binner.apply_predict(x_use, fg.used_mask_opt(), fg.lin_mask_opt());
-                        let gam_p = fg.gam.as_ref().map(|g| g.predict(x_use));
-                        let rg_p = fg.ridge.as_ref().map(|r| r.predict(x_use));
-                        let hrg_p = fg.huber_ridge.as_ref().map(|r| r.predict(x_use));
-                        let lr_p = fg.logreg.as_ref().map(|l| l.predict_logits(x_use));
+                        let d = fg.binner.apply_predict_cols(x_use, fg.used_mask_opt(), fg.lin_mask_opt());
+                        let gam_p = fg.gam.as_ref().map(|g| g.predict_cols(x_use));
+                        let rg_p = fg.ridge.as_ref().map(|r| r.predict_cols(x_use));
+                        let hrg_p = fg.huber_ridge.as_ref().map(|r| r.predict_cols(x_use));
+                        let lr_p = fg.logreg.as_ref().map(|l| l.predict_logits_cols(x_use));
                         (d, gam_p, rg_p, hrg_p, lr_p)
                     })
                     .collect();
@@ -5044,7 +5077,7 @@ impl AutoModel {
                 Ok(out)
             }
             Task::Multiclass { n_classes } => {
-                let (probs, _) = self.predict_proba(x)?;
+                let (probs, _) = self.predict_proba_cols(x)?;
                 Ok((0..n)
                     .map(|i| {
                         let row = &probs[i * n_classes..(i + 1) * n_classes];
@@ -5065,6 +5098,12 @@ impl AutoModel {
 
     /// Predict class probabilities (`[n * n_classes]`, row-major) for binary or multiclass tasks.
     pub fn predict_proba(&self, x: &[Vec<f64>]) -> Result<(Vec<f64>, usize), VgbtError> {
+        let slices: Vec<&[f64]> = x.iter().map(Vec::as_slice).collect();
+        self.predict_proba_cols(&slices)
+    }
+
+    /// Zero-copy column-slice variant of [`AutoModel::predict_proba`].
+    pub fn predict_proba_cols(&self, x: &[&[f64]]) -> Result<(Vec<f64>, usize), VgbtError> {
         let expected_k = if self.profile.k > 0 {
             self.profile.k
         } else {
@@ -5076,7 +5115,7 @@ impl AutoModel {
                 "predict_proba is only supported for Binary and Multiclass tasks".into(),
             )),
             Task::Binary => {
-                let p1 = self.predict(x)?;
+                let p1 = self.predict_cols(x)?;
                 let mut out = vec![0.0; n * 2];
                 for i in 0..n {
                     out[i * 2] = 1.0 - p1[i];
@@ -5104,8 +5143,8 @@ impl AutoModel {
                     .folds
                     .par_iter()
                     .map(|fg| {
-                        let d = fg.binner.apply_predict(x, fg.used_mask_opt(), fg.lin_mask_opt());
-                        let f0_l = fg.softmax_ridge.as_ref().map(|sm| sm.predict_logits(x));
+                        let d = fg.binner.apply_predict_cols(x, fg.used_mask_opt(), fg.lin_mask_opt());
+                        let f0_l = fg.softmax_ridge.as_ref().map(|sm| sm.predict_logits_cols(x));
                         (d, f0_l)
                     })
                     .collect();

@@ -827,8 +827,19 @@ impl Binner {
         used_mask: Option<&[bool]>,
         lin_used_mask: Option<&[bool]>,
     ) -> BinnedData {
+        let slices: Vec<&[f64]> = cols.iter().map(Vec::as_slice).collect();
+        self.apply_predict_cols(&slices, used_mask, lin_used_mask)
+    }
+
+    /// Zero-copy slice-based variant of [`Binner::apply_predict`].
+    pub fn apply_predict_cols(
+        &self,
+        cols: &[&[f64]],
+        used_mask: Option<&[bool]>,
+        lin_used_mask: Option<&[bool]>,
+    ) -> BinnedData {
         let k = self.n_features;
-        let n = cols.first().map_or(0, Vec::len);
+        let n = cols.first().map_or(0, |c| c.len());
         let any_lin = lin_used_mask.map_or(true, |m| m.iter().any(|&b| b));
         let mut bins = vec![0u8; k * n];
         let mut x_norm = if any_lin { vec![0.0f32; k * n] } else { Vec::new() };

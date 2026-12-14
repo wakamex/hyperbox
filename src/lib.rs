@@ -77,7 +77,7 @@ pub(crate) mod serde_util {
         use super::*;
 
         pub fn serialize<S: Serializer>(val: &f64, s: S) -> Result<S::Ok, S::Error> {
-            if val.is_finite() {
+            if !s.is_human_readable() || val.is_finite() {
                 s.serialize_f64(*val)
             } else if val.is_nan() {
                 s.serialize_str("NaN")
@@ -89,6 +89,9 @@ pub(crate) mod serde_util {
         }
 
         pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
+            if !d.is_human_readable() {
+                return f64::deserialize(d);
+            }
             struct V;
             impl<'de> de::Visitor<'de> for V {
                 type Value = f64;
