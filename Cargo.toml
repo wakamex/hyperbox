@@ -3,7 +3,6 @@ name = "hyperbox"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
-publish = false
 description = "Pure-Rust CPU gradient-boosted decision trees with zero-HPO auto-ensembling, linear leaves, heavy-tail heads, and swappable entity stores"
 readme = "README.md"
 license = "MIT"
