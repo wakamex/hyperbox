@@ -448,7 +448,7 @@ def make_optical_favicon_svg(px: int, dark: bool = True, mono: bool = False) -> 
     )
 
 
-def make_banner_svg(dark: bool, w: int = 1280, h: int = 360) -> str:
+def make_banner_svg(dark: bool, w: int = 1280, h: int = 360, solid_bg: bool = False) -> str:
     pal = DARK_PAL if dark else LIGHT_PAL
     mark_size = 216.0
     s = mark_size / 128.0
@@ -456,11 +456,12 @@ def make_banner_svg(dark: bool, w: int = 1280, h: int = 360) -> str:
     my = (h - mark_size) * 0.5
     tx = 360.0
     wm_svg = wordmark_path_svg(WORDMARK, tx, 182.0, 104.0, -2.0, pal["text"])
+    bg_rect = f'  <rect width="{w}" height="{h}" rx="18" fill="{pal["bg"]}"/>\n' if solid_bg else ""
     return f'''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}">
   <defs>
     {hbox_defs(pal, "bn")}
   </defs>
-  <g transform="translate({mx:.1f},{my:.1f}) scale({s:.5f})">
+{bg_rect}  <g transform="translate({mx:.1f},{my:.1f}) scale({s:.5f})">
     {hbox_svg_body(pal, "bn")}
   </g>
   {wm_svg}
@@ -870,7 +871,9 @@ def main() -> None:
     for px in (16, 24, 32):
         write_svg_and_png(f"hyperbox-favicon-{px}", make_optical_favicon_svg(px, dark=True), out_dir)
 
-    write_svg_and_png("hyperbox-banner-dark", make_banner_svg(dark=True), out_dir)
+    write_svg_and_png("hyperbox-banner-dark", make_banner_svg(dark=True, solid_bg=False), out_dir)
+    # Render hyperbox-banner-dark.png on a #0D1117 rounded card so plain Markdown ![...](assets/hyperbox-banner-dark.png) works on both dark and light themes
+    cairosvg.svg2png(bytestring=make_banner_svg(dark=True, solid_bg=True).encode("utf-8"), write_to=str(out_dir / "hyperbox-banner-dark.png"))
     write_svg_and_png("hyperbox-banner-light", make_banner_svg(dark=False), out_dir)
     write_svg_and_png("hyperbox-social", make_social_svg(), out_dir)
 

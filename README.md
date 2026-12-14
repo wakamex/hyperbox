@@ -1,4 +1,4 @@
-![hyperbox](assets/hyperbox-social.png)
+![hyperbox](assets/hyperbox-banner-dark.png)
 
 ![hyperbox 3D and multi-dimensional ensemble loop](assets/hyperbox-loop.webp)
 
