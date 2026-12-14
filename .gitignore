@@ -2,6 +2,7 @@
 /.aop
 /python/target
 /python/.venv
+.env
 __pycache__/
 *.pyc
 *.so
