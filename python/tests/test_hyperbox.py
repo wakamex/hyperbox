@@ -404,6 +404,40 @@ class TestHyperbox(unittest.TestCase):
             HyperboxRegressor(mode="fast").fit(X, y, time=time_num, groups=time_num)
         with self.assertRaises(ValueError):
             HyperboxRegressor(mode="fast").fit(X, y, time=time_num, folds=folds)
+        with self.assertRaises(ValueError):
+            HyperboxRegressor(mode="fast").fit(X, y, time=time_num[:-1])
+        with self.assertRaises(ValueError):
+            make_temporal_folds(np.array(["2026-01-01", None, "2026-01-03"], dtype=object))
+        with self.assertRaises(ValueError):
+            make_temporal_folds(np.array([1 + 2j, 3 + 4j]))
+
+        # Nanosecond precision above 2^53 must not collapse distinct timestamps
+        ns_times = np.array(
+            ["2026-01-01T00:00:00.000000001", "2026-01-01T00:00:00.000000100", "2026-01-01T00:00:00.000000200"],
+            dtype="datetime64[ns]",
+        )
+        ns_folds = make_temporal_folds(ns_times, n_folds=2)
+        self.assertEqual(len(ns_folds), 2)
+
+    def test_time_limit_fit(self) -> None:
+        rng = np.random.default_rng(11)
+        X = rng.normal(size=(120, 4))
+        y = 1.5 * X[:, 0] - 0.5 * X[:, 1] + rng.normal(scale=0.1, size=120)
+        reg = HyperboxRegressor(mode="standard", n_folds=3, time_limit=0.05).fit(X, y)
+        preds = reg.predict(X[:5])
+        self.assertEqual(preds.shape, (5,))
+        self.assertTrue(np.all(np.isfinite(preds)))
+
+        y_cls = (X[:, 0] > 0).astype(int)
+        clf = HyperboxClassifier(mode="standard", n_folds=3).fit(X, y_cls, time_limit=0.05)
+        proba = clf.predict_proba(X[:5])
+        self.assertEqual(proba.shape, (5, 2))
+        self.assertTrue(np.all(np.isfinite(proba)))
+
+        with self.assertRaises(ValueError):
+            HyperboxRegressor(mode="fast", time_limit=-1.0).fit(X, y)
+        with self.assertRaises(ValueError):
+            HyperboxClassifier(mode="fast").fit(X, y_cls, time_limit=float("nan"))
 
 
 if __name__ == "__main__":

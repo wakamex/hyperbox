@@ -131,6 +131,9 @@ pub struct AutoConfig {
     /// Regression objective (`Auto` by default; `L2` or `PseudoHuber { delta }` for explicit control).
     #[cfg_attr(feature = "serde", serde(default))]
     pub regression_loss: RegressionLoss,
+    /// Optional wall-clock fit budget in seconds (checked between rounds and chains).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub time_limit: Option<f64>,
 }
 
 impl AutoConfig {
@@ -151,6 +154,7 @@ impl AutoConfig {
             seed: 42,
             prune_oof_rel_tol: Self::default_prune_tol(mode),
             regression_loss: RegressionLoss::Auto,
+            time_limit: None,
         }
     }
     pub fn binary(mode: AutoMode) -> Self {
@@ -163,6 +167,7 @@ impl AutoConfig {
             seed: 42,
             prune_oof_rel_tol: Self::default_prune_tol(mode),
             regression_loss: RegressionLoss::Auto,
+            time_limit: None,
         }
     }
     pub fn multiclass(n_classes: usize, mode: AutoMode) -> Self {
@@ -175,6 +180,7 @@ impl AutoConfig {
             seed: 42,
             prune_oof_rel_tol: Self::default_prune_tol(mode),
             regression_loss: RegressionLoss::Auto,
+            time_limit: None,
         }
     }
 }
@@ -859,12 +865,9 @@ pub fn make_temporal_folds(
 
     let mut blocks: Vec<Vec<usize>> = Vec::new();
     for idx in order {
-        if let Some(last) = blocks.last_mut()
-            && time[last[0]] == time[idx]
-        {
-            last.push(idx);
-        } else {
-            blocks.push(vec![idx]);
+        match blocks.last_mut() {
+            Some(last) if time[last[0]] == time[idx] => last.push(idx),
+            _ => blocks.push(vec![idx]),
         }
     }
     if blocks.len() < 2 {
@@ -3650,6 +3653,18 @@ impl AutoModel {
     let oof_covered = validate_fit_options(n, &opts, folds, custom_folds)?;
 
     let t_start = Instant::now();
+    let deadline = match cfg.time_limit {
+        Some(t) if !t.is_finite() || t < 0.0 => {
+            return Err(VgbtError::InvalidInput(format!(
+                "time_limit must be finite and >= 0 (got {t})"
+            )));
+        }
+        Some(0.0) => Some(t_start),
+        Some(t) => std::time::Duration::try_from_secs_f64(t)
+            .ok()
+            .and_then(|d| t_start.checked_add(d)),
+        None => None,
+    };
     let mut profile = DatasetProfile::from_data(n, k, is_cat, y_tr, cfg.task);
     if cfg.task == Task::Regression && opts.sample_weight.is_some() {
         let rob_w = weighted_mad_sigma(y_tr, opts.sample_weight);
@@ -3917,6 +3932,9 @@ impl AutoModel {
             .wrapping_add(spec_seed_off);
         mcfg.min_data_in_leaf = mcfg.min_data_in_leaf.min((tr_len / 10).max(1));
         mcfg.min_linear_hessian = (mcfg.min_data_in_leaf as f64).clamp(4.0, 10.0);
+        if ci > 0 && deadline.is_some_and(|dl| Instant::now() >= dl) {
+            mcfg.max_rounds = 0;
+        }
 
         match spec.head {
             RegHead::OrdinalGpd => {
@@ -3928,6 +3946,7 @@ impl AutoModel {
                         sample_weight: w_f_tr,
                         valid: Some((d_va, y_f_va)),
                         valid_weight: w_f_va,
+                        deadline,
                         ..Default::default()
                     },
                     loss,
@@ -3964,6 +3983,7 @@ impl AutoModel {
                         sample_weight: w_f_tr,
                         valid: Some((d_va, &y_va_sc)),
                         valid_weight: w_f_va,
+                        deadline,
                         ..Default::default()
                     },
                     Loss::Tweedie { power },
@@ -3991,6 +4011,7 @@ impl AutoModel {
                         valid_weight: w_f_va,
                         init_tr: f0_pair.map(|p| p.0),
                         init_va: f0_pair.map(|p| p.1),
+                        deadline,
                         ..Default::default()
                     },
                     Loss::PseudoHuber { delta },
@@ -4038,6 +4059,7 @@ impl AutoModel {
                         valid_weight: w_f_va,
                         init_tr: f0_pair.map(|p| p.0),
                         init_va: f0_pair.map(|p| p.1),
+                        deadline,
                         ..Default::default()
                     },
                     Loss::L2,
@@ -4251,18 +4273,23 @@ impl AutoModel {
         } else {
             BestLowSnrBand::NormalBest
         };
-        let extra_specs = build_best_regression_extra_specs(
-            &profile,
-            resolved_huber_delta.unwrap_or(1.0),
-            band,
-        );
+        let extra_specs = if deadline.is_some_and(|dl| Instant::now() >= dl) {
+            Vec::new()
+        } else {
+            build_best_regression_extra_specs(
+                &profile,
+                resolved_huber_delta.unwrap_or(1.0),
+                band,
+            )
+        };
         let ci_base = m_cnt;
         specs.extend(extra_specs);
         m_cnt = specs.len();
 
         // Stage B: fit Best's chosen expansion chains reusing already-prepared fold state.
         let extra_slice = &specs[ci_base..];
-        staged.par_iter_mut().for_each(|fo| {
+        if !extra_slice.is_empty() {
+            staged.par_iter_mut().for_each(|fo| {
             crate::with_inner_seq(fold_inner_seq, || {
                 for (off, spec) in extra_slice.iter().enumerate() {
                     let (os, m, pv) = fit_one_reg_chain(
@@ -4284,7 +4311,8 @@ impl AutoModel {
                     fo.p_vas.push(pv);
                 }
             });
-        });
+            });
+        }
 
         staged
             .into_iter()
@@ -4439,6 +4467,9 @@ impl AutoModel {
                         mcfg.min_data_in_leaf = mcfg.min_data_in_leaf.min((tr_idx.len() / 10).max(1));
                         mcfg.min_linear_hessian =
                             (mcfg.min_data_in_leaf as f64 * cls_base_h * 2.0).clamp(2.0, 10.0);
+                        if ci > 0 && deadline.is_some_and(|dl| Instant::now() >= dl) {
+                            mcfg.max_rounds = 0;
+                        }
                         match cfg.task {
                             Task::Binary => {
                                 if let (F0Kind::LogisticRidge, Some((_, lt, lv))) = (spec.f0, &logreg_pack) {
@@ -4451,6 +4482,7 @@ impl AutoModel {
                                             valid_weight: w_f_va.as_deref(),
                                             init_tr: Some(lt),
                                             init_va: Some(lv),
+                                            deadline,
                                             ..Default::default()
                                         },
                                         Loss::BinaryLogLoss,
@@ -4479,6 +4511,7 @@ impl AutoModel {
                                             sample_weight: w_f_tr.as_deref(),
                                             valid: Some((&d_va, &y_f_va)),
                                             valid_weight: w_f_va.as_deref(),
+                                            deadline,
                                             ..Default::default()
                                         },
                                         Loss::BinaryLogLoss,
@@ -4507,6 +4540,7 @@ impl AutoModel {
                                             valid_weight: w_f_va.as_deref(),
                                             init_tr: Some(lt),
                                             init_va: Some(lv),
+                                            deadline,
                                             ..Default::default()
                                         },
                                         Loss::Multiclass { n_classes },
@@ -4531,6 +4565,7 @@ impl AutoModel {
                                             sample_weight: w_f_tr.as_deref(),
                                             valid: Some((&d_va, &y_f_va)),
                                             valid_weight: w_f_va.as_deref(),
+                                            deadline,
                                             ..Default::default()
                                         },
                                         Loss::Multiclass { n_classes },
@@ -6456,5 +6491,33 @@ mod tests {
         let mse_pn = y_pn.iter().zip(&out_pn.oof).map(|(a, b)| (a - b).powi(2)).sum::<f64>() / n_pn as f64;
         let skill_pn = 1.0 - mse_pn / var_y;
         assert!(skill_pn >= -0.002, "pure-noise heavy-tailed Fast OOF skill={skill_pn:+.5} < -0.002");
+    }
+
+    #[test]
+    fn auto_fit_respects_tight_time_limit() {
+        let mut rng = Rng::new(909);
+        let n = 400usize;
+        let x: Vec<Vec<f64>> = (0..6).map(|_| (0..n).map(|_| normal(&mut rng)).collect()).collect();
+        let y: Vec<f64> = (0..n).map(|i| 1.5 * x[0][i] - 0.7 * x[1][i] + 0.2 * normal(&mut rng)).collect();
+        let mut cfg = AutoConfig::regression(AutoMode::Best);
+        cfg.n_folds = 3;
+        cfg.time_limit = Some(0.05);
+        let out = AutoModel::fit_with(&x, &[false; 6], &y, AutoFitOptions::default(), &cfg).unwrap();
+        let preds = out.model.predict(&x).unwrap();
+        assert_eq!(preds.len(), n);
+        assert!(preds.iter().all(|v| v.is_finite()));
+        assert!(out.oof.iter().all(|v| v.is_finite()));
+
+        // Huge time_limit must not panic on Duration/Instant overflow.
+        cfg.time_limit = Some(1e20);
+        cfg.mode = AutoMode::Fast;
+        let out_huge = AutoModel::fit_with(&x, &[false; 6], &y, AutoFitOptions::default(), &cfg).unwrap();
+        assert_eq!(out_huge.oof.len(), n);
+
+        // Negative or NaN time_limit returns InvalidInput.
+        cfg.time_limit = Some(-1.0);
+        assert!(AutoModel::fit_with(&x, &[false; 6], &y, AutoFitOptions::default(), &cfg).is_err());
+        cfg.time_limit = Some(f64::NAN);
+        assert!(AutoModel::fit_with(&x, &[false; 6], &y, AutoFitOptions::default(), &cfg).is_err());
     }
 }

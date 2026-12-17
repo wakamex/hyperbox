@@ -27,6 +27,7 @@ class _AutoModel:
         groups: npt.NDArray[np.uint64] | None = None,
         sample_weight: npt.NDArray[np.float64] | None = None,
         folds: Sequence[tuple[Sequence[int], Sequence[int]]] | None = None,
+        time_limit: float | None = None,
         n_jobs: int | None = None,
     ) -> tuple[_AutoModel, npt.NDArray[np.float64], npt.NDArray[np.bool_]]: ...
     def predict(

@@ -161,6 +161,7 @@ class HyperboxRegressor(_BaseHyperboxEstimator, RegressorMixin):
         cat_features: Sequence[int | str] | np.ndarray | None = None,
         random_state: int = 42,
         n_jobs: int | None = None,
+        time_limit: float | None = None,
     ) -> None:
         self.mode = mode
         self.n_folds = n_folds
@@ -171,6 +172,7 @@ class HyperboxRegressor(_BaseHyperboxEstimator, RegressorMixin):
         self.cat_features = cat_features
         self.random_state = random_state
         self.n_jobs = n_jobs
+        self.time_limit = time_limit
 
     def fit(
         self,
@@ -181,6 +183,7 @@ class HyperboxRegressor(_BaseHyperboxEstimator, RegressorMixin):
         groups: Any = None,
         time: Any = None,
         folds: Iterable[tuple[Iterable[int], Iterable[int]]] | None = None,
+        time_limit: float | None = None,
     ) -> HyperboxRegressor:
         x_data, is_cat, schema = coerce_train_features(X, cat_features=self.cat_features)
         n_rows = _n_rows_of(x_data)
@@ -193,10 +196,14 @@ class HyperboxRegressor(_BaseHyperboxEstimator, RegressorMixin):
         if time is not None and (groups is not None or folds is not None):
             raise ValueError("time cannot be combined with groups or folds")
 
+        resolved_tl = self.time_limit if time_limit is None else time_limit
+        if resolved_tl is not None and (not np.isfinite(resolved_tl) or resolved_tl < 0):
+            raise ValueError(f"time_limit must be finite and >= 0, got {resolved_tl!r}")
+
         groups_arr = coerce_groups(groups, n_rows)
         sw_arr = coerce_sample_weight(sample_weight, n_rows)
         folds_list = (
-            make_temporal_folds(time, n_folds=self.n_folds)
+            make_temporal_folds(time, n_folds=self.n_folds, expected_len=n_rows)
             if time is not None
             else coerce_folds(folds)
         )
@@ -217,6 +224,7 @@ class HyperboxRegressor(_BaseHyperboxEstimator, RegressorMixin):
             groups=groups_arr,
             sample_weight=sw_arr,
             folds=folds_list,
+            time_limit=resolved_tl,
             n_jobs=self.n_jobs,
         )
         self._model = model
@@ -246,6 +254,7 @@ class HyperboxClassifier(_BaseHyperboxEstimator, ClassifierMixin):
         cat_features: Sequence[int | str] | np.ndarray | None = None,
         random_state: int = 42,
         n_jobs: int | None = None,
+        time_limit: float | None = None,
     ) -> None:
         self.mode = mode
         self.n_folds = n_folds
@@ -255,6 +264,7 @@ class HyperboxClassifier(_BaseHyperboxEstimator, ClassifierMixin):
         self.cat_features = cat_features
         self.random_state = random_state
         self.n_jobs = n_jobs
+        self.time_limit = time_limit
 
     def fit(
         self,
@@ -265,6 +275,7 @@ class HyperboxClassifier(_BaseHyperboxEstimator, ClassifierMixin):
         groups: Any = None,
         time: Any = None,
         folds: Iterable[tuple[Iterable[int], Iterable[int]]] | None = None,
+        time_limit: float | None = None,
     ) -> HyperboxClassifier:
         x_data, is_cat, schema = coerce_train_features(X, cat_features=self.cat_features)
         n_rows = _n_rows_of(x_data)
@@ -291,10 +302,14 @@ class HyperboxClassifier(_BaseHyperboxEstimator, ClassifierMixin):
         if time is not None and (groups is not None or folds is not None):
             raise ValueError("time cannot be combined with groups or folds")
 
+        resolved_tl = self.time_limit if time_limit is None else time_limit
+        if resolved_tl is not None and (not np.isfinite(resolved_tl) or resolved_tl < 0):
+            raise ValueError(f"time_limit must be finite and >= 0, got {resolved_tl!r}")
+
         groups_arr = coerce_groups(groups, n_rows)
         sw_arr = coerce_sample_weight(sample_weight, n_rows)
         folds_list = (
-            make_temporal_folds(time, n_folds=self.n_folds, y=y_idx)
+            make_temporal_folds(time, n_folds=self.n_folds, y=y_idx, expected_len=n_rows)
             if time is not None
             else coerce_folds(folds)
         )
@@ -315,6 +330,7 @@ class HyperboxClassifier(_BaseHyperboxEstimator, ClassifierMixin):
             groups=groups_arr,
             sample_weight=sw_arr,
             folds=folds_list,
+            time_limit=resolved_tl,
             n_jobs=self.n_jobs,
         )
         self._model = model

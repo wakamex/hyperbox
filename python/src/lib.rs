@@ -188,6 +188,7 @@ impl PyAutoModel {
         groups = None,
         sample_weight = None,
         folds = None,
+        time_limit = None,
         n_jobs = None,
     ))]
     #[allow(clippy::too_many_arguments)]
@@ -210,6 +211,7 @@ impl PyAutoModel {
         groups: Option<PyReadonlyArray1<'py, u64>>,
         sample_weight: Option<PyReadonlyArray1<'py, f64>>,
         folds: Option<Vec<(Vec<usize>, Vec<usize>)>>,
+        time_limit: Option<f64>,
         n_jobs: Option<isize>,
     ) -> PyResult<(Self, Py<PyArray1<f64>>, Py<PyArray1<bool>>)> {
         let task_parsed = parse_task(task, n_classes)?;
@@ -235,6 +237,7 @@ impl PyAutoModel {
             seed,
             prune_oof_rel_tol: tol,
             regression_loss: reg_loss_parsed,
+            time_limit,
         };
 
         let mat = extract_feature_matrix(x)?;

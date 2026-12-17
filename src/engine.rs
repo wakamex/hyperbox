@@ -9606,6 +9606,8 @@ pub struct FitOptions<'a> {
     pub profile: Option<&'a mut FitProfile>,
     /// Optional per-leaf linear-vs-constant gating diagnostics accumulator.
     pub gate_diag: Option<&'a mut GateDiagnostics>,
+    /// Optional wall-clock deadline checked at the start of each boosting round (after round 0).
+    pub deadline: Option<Instant>,
 }
 
 impl Model {
@@ -9641,6 +9643,7 @@ impl Model {
             cfg,
             opts.profile,
             opts.gate_diag,
+            opts.deadline,
         )
     }
 }
@@ -9658,6 +9661,7 @@ fn fit_core_internal(
     cfg: &Config,
     mut prof: Option<&mut FitProfile>,
     mut gate_diag: Option<&mut GateDiagnostics>,
+    deadline: Option<Instant>,
 ) -> Model {
     let out_dim = loss.n_outputs();
     assert!(out_dim >= 1, "loss must have at least 1 output");
@@ -9761,6 +9765,9 @@ fn fit_core_internal(
     let mut oob_c_inited = false;
 
     for round in 0..cfg.max_rounds {
+        if round > 0 && deadline.is_some_and(|dl| Instant::now() >= dl) {
+            break;
+        }
         let t_gh = prof.is_some().then(Instant::now);
         loss.grad_hess_into(&raw, &targets, norm_w.as_deref(), &mut gh, dim, pool_ref);
         if let (Some(p), Some(t)) = (prof.as_deref_mut(), t_gh) {

@@ -651,28 +651,64 @@ def coerce_folds(
 
 
 def _coerce_time_values(time: Any, n_rows: int) -> np.ndarray:
+    # Normalize tz-aware pandas Series/DatetimeIndex to UTC naive datetime64 before to_numpy_1d.
+    tz = getattr(getattr(time, "dt", None), "tz", None)
+    if tz is not None:
+        time = time.dt.tz_convert("UTC").dt.tz_localize(None)
     arr = to_numpy_1d(time)
     if arr.ndim != 1 or len(arr) != n_rows:
         raise ValueError(f"time must be 1D of length {n_rows}, got shape {arr.shape}")
+    if np.issubdtype(arr.dtype, np.bool_):
+        raise ValueError("time cannot be boolean")
+    if np.issubdtype(arr.dtype, np.complexfloating):
+        raise ValueError("time cannot be complex")
     if np.issubdtype(arr.dtype, np.datetime64):
         if np.any(np.isnat(arr)):
             raise ValueError("time contains missing values (NaT)")
-        return arr.astype("datetime64[ns]").astype(np.int64).astype(np.float64)
-    if np.issubdtype(arr.dtype, np.number):
-        vals = np.asarray(arr, dtype=np.float64)
-        if not np.all(np.isfinite(vals)):
+        return arr
+    if np.issubdtype(arr.dtype, np.integer):
+        return arr
+    if np.issubdtype(arr.dtype, np.floating):
+        if not np.all(np.isfinite(arr)):
             raise ValueError("time contains non-finite values (NaN/Inf)")
-        return vals
+        return arr
+
+    if arr.dtype == object:
+        items = arr.tolist()
+        if any(_is_missing_scalar(v) for v in items):
+            raise ValueError("time contains missing values (None/NaN/NaT)")
+        if items and all(isinstance(v, (int, np.integer)) and not isinstance(v, bool) for v in items):
+            return np.asarray(items, dtype=np.int64)
+        if items and all(isinstance(v, (int, float, np.number)) and not isinstance(v, (bool, complex)) for v in items):
+            vals = np.asarray(items, dtype=np.float64)
+            if not np.all(np.isfinite(vals)):
+                raise ValueError("time contains non-finite values (NaN/Inf)")
+            return vals
+
+    dt: np.ndarray | None = None
     try:
         dt = np.asarray(arr, dtype="datetime64[ns]")
+    except (ValueError, TypeError):
+        dt = None
+    if dt is not None:
         if np.any(np.isnat(dt)):
             raise ValueError("time contains missing values (NaT)")
-        return dt.astype(np.int64).astype(np.float64)
-    except (ValueError, TypeError):
-        vals = np.asarray(arr, dtype=np.float64)
-        if not np.all(np.isfinite(vals)):
-            raise ValueError("time contains non-finite values (NaN/Inf)")
-        return vals
+        return dt
+
+    try:
+        import pandas as pd  # type: ignore[import-not-found]
+    except ImportError:
+        pd = None
+    if pd is not None:
+        parsed = pd.to_datetime(time, errors="coerce", utc=True)
+        if parsed.isna().any():
+            raise ValueError("time contains unparseable or missing values")
+        return parsed.dt.tz_localize(None).to_numpy(dtype="datetime64[ns]")
+
+    vals = np.asarray(arr, dtype=np.float64)
+    if not np.all(np.isfinite(vals)):
+        raise ValueError("time contains non-finite values (NaN/Inf)")
+    return vals
 
 
 def make_temporal_folds(
@@ -680,6 +716,7 @@ def make_temporal_folds(
     n_folds: int = 8,
     *,
     y: Any = None,
+    expected_len: int | None = None,
 ) -> list[tuple[list[int], list[int]]]:
     """Build deterministic expanding-window temporal ``(train_idx, val_idx)`` folds.
 
@@ -690,8 +727,8 @@ def make_temporal_folds(
     if n_folds < 2:
         raise ValueError(f"temporal CV requires n_folds >= 2, got {n_folds}")
     arr = to_numpy_1d(time)
-    n_rows = len(arr)
-    time_vals = _coerce_time_values(arr, n_rows)
+    n_rows = len(arr) if expected_len is None else expected_len
+    time_vals = _coerce_time_values(time, n_rows)
 
     order = np.argsort(time_vals, kind="mergesort")
     sorted_t = time_vals[order]
