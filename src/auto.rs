@@ -5042,7 +5042,7 @@ impl AutoModel {
                     let refit_r = if spec.cfg.max_rounds == 0 {
                         0
                     } else {
-                        (mean_top_r.round() as usize).clamp(1, spec.cfg.max_rounds)
+                        (mean_top_r.round() as usize).min(spec.cfg.max_rounds)
                     };
                     mcfg.max_rounds = refit_r;
                     mcfg.patience = refit_r.max(1);
