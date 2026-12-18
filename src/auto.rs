@@ -4928,28 +4928,318 @@ impl AutoModel {
         }
     }
 
-    let fold_groups: Vec<FoldGroup> = fold_outs
-        .into_iter()
-        .map(|(_, _, ote, binner, gam, ridge, huber_ridge, logreg, softmax_ridge, models, _)| {
-            let kept_models: Vec<(f64, F0Kind, f64, TailExtrapolatedModel)> = models
-                .into_iter()
-                .enumerate()
-                .filter_map(|(ci, (out_scale, m))| {
-                    if weights[ci] > 0.0 {
-                        Some((weights[ci], specs[ci].f0, out_scale, m))
+    let fold_groups: Vec<FoldGroup> = {
+        // When custom folds do not cover 100% of rows in training or have strongly unequal
+        // training sizes (e.g. expanding-window temporal folds), averaging the K CV fold models
+        // leaves the latest chunk out of every training set and gives stale early-prefix folds
+        // equal weight. Refit the OOF-selected chains and weights once on 100% of the data using
+        // the round counts learned by the largest CV folds.
+        let needs_full_refit = if custom_folds && !fold_outs.is_empty() && !deadline.is_some_and(|dl| Instant::now() >= dl) {
+            let mut tr_counts = vec![0usize; n];
+            let mut min_tr = usize::MAX;
+            let mut max_tr = 0usize;
+            for (tr_idx, _) in folds {
+                min_tr = min_tr.min(tr_idx.len());
+                max_tr = max_tr.max(tr_idx.len());
+                for &i in tr_idx {
+                    tr_counts[i] += 1;
+                }
+            }
+            tr_counts.iter().any(|&c| c == 0) || min_tr * 4 < max_tr * 3
+        } else {
+            false
+        };
+
+        if needs_full_refit {
+            let x_full0: Vec<Vec<f64>> = x_tr.iter().map(|s| s.to_vec()).collect();
+            let x_empty0: Vec<Vec<f64>> = vec![Vec::new(); k];
+            let f_seed = cfg.seed.wrapping_add(7919);
+            let (ote, x_full, _, cat_use) = HighCardOteEncoder::fit_transform(
+                &x_full0,
+                &x_empty0,
+                is_cat,
+                &high_card_mask,
+                y_tr,
+                f_seed,
+            );
+            let smooth_opts = SmoothOptions {
+                groups: opts.groups,
+                sample_weight: opts.sample_weight,
+                seed: f_seed,
+            };
+            let gam_pack = if keep_gam {
+                let gam = SplineGamModel::fit_with(&x_full, &cat_use, y_tr, smooth_opts);
+                let pt = gam.predict(&x_full);
+                Some((gam, pt, Vec::new()))
+            } else {
+                None
+            };
+            let ridge_pack = if keep_ridge {
+                let rg = RidgeModel::fit_with(&x_full, &cat_use, y_tr, smooth_opts);
+                let pt = rg.predict(&x_full);
+                Some((rg, pt, Vec::new()))
+            } else {
+                None
+            };
+            let huber_ridge_pack = if keep_huber_ridge {
+                let hd = resolved_huber_delta.unwrap_or(1.0);
+                let rg = RidgeModel::fit_huber_with(&x_full, &cat_use, y_tr, hd, smooth_opts);
+                let pt = rg.predict(&x_full);
+                Some((rg, pt, Vec::new()))
+            } else {
+                None
+            };
+            let logreg_pack = if keep_logreg {
+                let lr_m = LogisticRidgeModel::fit_with(&x_full, &cat_use, y_tr, true, smooth_opts);
+                let pt = lr_m.predict_logits(&x_full);
+                Some((lr_m, pt, Vec::<f64>::new()))
+            } else {
+                None
+            };
+            let softmax_pack = if keep_softmax_ridge {
+                if let Task::Multiclass { n_classes } = cfg.task {
+                    let sm = SoftmaxRidgeModel::fit_with(&x_full, &cat_use, y_tr, n_classes, smooth_opts);
+                    let pt = sm.predict_logits(&x_full);
+                    Some((sm, pt, Vec::<f64>::new()))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            let binner = Binner::fit_with_categorical(&x_full, &cat_use);
+            let d_full = binner.apply(&x_full);
+            let cls_base_h = match cfg.task {
+                Task::Regression => 1.0,
+                Task::Binary => {
+                    let pos = y_tr.iter().filter(|&&v| v > 0.5).count() as f64;
+                    let p_bar = (pos / y_tr.len().max(1) as f64).clamp(0.01, 0.99);
+                    p_bar * (1.0 - p_bar)
+                }
+                Task::Multiclass { n_classes } => (2.0 / n_classes.max(2) as f64).min(0.5),
+            };
+
+            // Rank folds by training size so expanding-window refits use the round count
+            // calibrated on the largest folds rather than tiny early prefixes.
+            let mut fold_order: Vec<(usize, usize)> = folds.iter().enumerate().map(|(fi, (tr, _))| (fi, tr.len())).collect();
+            fold_order.sort_by_key(|&(_, len)| len);
+            let top_half = &fold_order[fold_order.len() / 2..];
+
+            let kept_indices: Vec<usize> = (0..m_cnt).filter(|&ci| weights[ci] > 0.0).collect();
+            let kept_models: Vec<(f64, F0Kind, f64, TailExtrapolatedModel)> = kept_indices
+                .par_iter()
+                .map(|&ci| {
+                    let spec = &specs[ci];
+                    let mut mcfg = spec.cfg.clone();
+                    let spec_seed_off = spec.cfg.seed.wrapping_sub(42);
+                    mcfg.seed = cfg.seed.wrapping_add((ci as u64) * 29).wrapping_add(spec_seed_off);
+                    let mean_top_r = top_half
+                        .iter()
+                        .map(|&(fi, _)| fold_outs[fi].9[ci].1.base.trees.len())
+                        .sum::<usize>() as f64
+                        / top_half.len().max(1) as f64;
+                    let refit_r = if spec.cfg.max_rounds == 0 {
+                        0
                     } else {
-                        None
-                    }
+                        (mean_top_r.round() as usize).clamp(1, spec.cfg.max_rounds)
+                    };
+                    mcfg.max_rounds = refit_r;
+                    mcfg.patience = refit_r.max(1);
+
+                    let (out_scale, model) = if cfg.task == Task::Regression {
+                        mcfg.min_data_in_leaf = mcfg.min_data_in_leaf.min((n / 10).max(1));
+                        mcfg.min_linear_hessian = (mcfg.min_data_in_leaf as f64).clamp(4.0, 10.0);
+                        match spec.head {
+                            RegHead::OrdinalGpd => {
+                                let loss = Loss::Ordinal(TargetBins::tail_focused(y_tr, &ASYM_PROBS, 2.0));
+                                let base_m = Model::fit_with(
+                                    &d_full,
+                                    y_tr,
+                                    FitOptions {
+                                        sample_weight: opts.sample_weight,
+                                        deadline,
+                                        ..Default::default()
+                                    },
+                                    loss,
+                                    &mcfg,
+                                );
+                                let min_exc = (n / 50).clamp(40, 250);
+                                let tm = TailExtrapolatedModel::fit_on_base(
+                                    base_m,
+                                    &d_full,
+                                    y_tr,
+                                    None,
+                                    min_exc,
+                                    mcfg.seed,
+                                );
+                                (1.0, tm)
+                            }
+                            RegHead::Tweedie(p_tenths) => {
+                                let power = p_tenths as f64 * 0.1;
+                                let y_scale = if let Some(wf) = opts.sample_weight {
+                                    let ws: f64 = wf.iter().sum();
+                                    (y_tr.iter().zip(wf).map(|(&v, &wt)| v * wt).sum::<f64>() / ws.max(1e-12)).max(1e-6)
+                                } else {
+                                    (y_tr.iter().sum::<f64>() / y_tr.len().max(1) as f64).max(1e-6)
+                                };
+                                let inv_s = 1.0 / y_scale;
+                                let y_tr_sc: Vec<f64> = y_tr.iter().map(|&v| (v * inv_s).max(0.0)).collect();
+                                let base_m = Model::fit_with(
+                                    &d_full,
+                                    &y_tr_sc,
+                                    FitOptions {
+                                        sample_weight: opts.sample_weight,
+                                        deadline,
+                                        ..Default::default()
+                                    },
+                                    Loss::Tweedie { power },
+                                    &mcfg,
+                                );
+                                (
+                                    y_scale,
+                                    TailExtrapolatedModel {
+                                        format_version: crate::ARTIFACT_FORMAT_VERSION,
+                                        base: base_m,
+                                        upper: None,
+                                    },
+                                )
+                            }
+                            RegHead::PseudoHuber { delta, recenter_mean } => {
+                                let f0_tr = resolve_reg_f0(spec.f0, &gam_pack, &ridge_pack, &huber_ridge_pack).map(|p| p.0);
+                                let mut base_m = Model::fit_with(
+                                    &d_full,
+                                    y_tr,
+                                    FitOptions {
+                                        sample_weight: opts.sample_weight,
+                                        init_tr: f0_tr,
+                                        deadline,
+                                        ..Default::default()
+                                    },
+                                    Loss::PseudoHuber { delta },
+                                    &mcfg,
+                                );
+                                if recenter_mean && !base_m.base.is_empty() {
+                                    let p_tr_tree = base_m.predict(&d_full);
+                                    let mut num = 0.0;
+                                    let mut den = 0.0;
+                                    for i in 0..y_tr.len() {
+                                        let wi = opts.sample_weight.map_or(1.0, |ws| ws[i].max(0.0));
+                                        let f0_i = f0_tr.map_or(0.0, |p| p[i]);
+                                        num += wi * (y_tr[i] - (f0_i + p_tr_tree[i]));
+                                        den += wi;
+                                    }
+                                    if den > 1e-12 {
+                                        base_m.base[0] += num / den;
+                                        base_m.compile_in_place();
+                                    }
+                                }
+                                (
+                                    1.0,
+                                    TailExtrapolatedModel {
+                                        format_version: crate::ARTIFACT_FORMAT_VERSION,
+                                        base: base_m,
+                                        upper: None,
+                                    },
+                                )
+                            }
+                            RegHead::L2 => {
+                                let f0_tr = resolve_reg_f0(spec.f0, &gam_pack, &ridge_pack, &huber_ridge_pack).map(|p| p.0);
+                                let base_m = Model::fit_with(
+                                    &d_full,
+                                    y_tr,
+                                    FitOptions {
+                                        sample_weight: opts.sample_weight,
+                                        init_tr: f0_tr,
+                                        deadline,
+                                        ..Default::default()
+                                    },
+                                    Loss::L2,
+                                    &mcfg,
+                                );
+                                (
+                                    1.0,
+                                    TailExtrapolatedModel {
+                                        format_version: crate::ARTIFACT_FORMAT_VERSION,
+                                        base: base_m,
+                                        upper: None,
+                                    },
+                                )
+                            }
+                        }
+                    } else {
+                        mcfg.min_data_in_leaf = mcfg.min_data_in_leaf.min((n / 10).max(1));
+                        mcfg.min_linear_hessian = (mcfg.min_data_in_leaf as f64 * cls_base_h * 2.0).clamp(2.0, 10.0);
+                        match cfg.task {
+                            Task::Binary => {
+                                let f0_tr = if let (F0Kind::LogisticRidge, Some((_, lt, _))) = (spec.f0, &logreg_pack) {
+                                    Some(lt.as_slice())
+                                } else {
+                                    None
+                                };
+                                let base_m = Model::fit_with(
+                                    &d_full,
+                                    y_tr,
+                                    FitOptions {
+                                        sample_weight: opts.sample_weight,
+                                        init_tr: f0_tr,
+                                        deadline,
+                                        ..Default::default()
+                                    },
+                                    Loss::BinaryLogLoss,
+                                    &mcfg,
+                                );
+                                (
+                                    1.0,
+                                    TailExtrapolatedModel {
+                                        format_version: crate::ARTIFACT_FORMAT_VERSION,
+                                        base: base_m,
+                                        upper: None,
+                                    },
+                                )
+                            }
+                            Task::Multiclass { n_classes } => {
+                                let f0_tr = if let (F0Kind::SoftmaxRidge, Some((_, lt, _))) = (spec.f0, &softmax_pack) {
+                                    Some(lt.as_slice())
+                                } else {
+                                    None
+                                };
+                                let base_m = Model::fit_with(
+                                    &d_full,
+                                    y_tr,
+                                    FitOptions {
+                                        sample_weight: opts.sample_weight,
+                                        init_tr: f0_tr,
+                                        deadline,
+                                        ..Default::default()
+                                    },
+                                    Loss::Multiclass { n_classes },
+                                    &mcfg,
+                                );
+                                (
+                                    1.0,
+                                    TailExtrapolatedModel {
+                                        format_version: crate::ARTIFACT_FORMAT_VERSION,
+                                        base: base_m,
+                                        upper: None,
+                                    },
+                                )
+                            }
+                            Task::Regression => unreachable!(),
+                        }
+                    };
+                    (weights[ci], spec.f0, out_scale, model)
                 })
                 .collect();
+
             let mut fg = FoldGroup {
                 ote,
                 binner,
-                gam: if keep_gam { gam } else { None },
-                ridge: if keep_ridge { ridge } else { None },
-                huber_ridge: if keep_huber_ridge { huber_ridge } else { None },
-                logreg: if keep_logreg { logreg } else { None },
-                softmax_ridge: if keep_softmax_ridge { softmax_ridge } else { None },
+                gam: gam_pack.map(|(g, _, _)| g),
+                ridge: ridge_pack.map(|(r, _, _)| r),
+                huber_ridge: huber_ridge_pack.map(|(r, _, _)| r),
+                logreg: logreg_pack.map(|(l, _, _)| l),
+                softmax_ridge: softmax_pack.map(|(s, _, _)| s),
                 models: kept_models,
                 used_mask: Vec::new(),
                 lin_used_mask: Vec::new(),
@@ -4961,9 +5251,46 @@ impl AutoModel {
             }
             fg.used_mask = umask;
             fg.lin_used_mask = lmask;
-            fg
-        })
-        .collect();
+            vec![fg]
+        } else {
+            fold_outs
+                .into_iter()
+                .map(|(_, _, ote, binner, gam, ridge, huber_ridge, logreg, softmax_ridge, models, _)| {
+                    let kept_models: Vec<(f64, F0Kind, f64, TailExtrapolatedModel)> = models
+                        .into_iter()
+                        .enumerate()
+                        .filter_map(|(ci, (out_scale, m))| {
+                            if weights[ci] > 0.0 {
+                                Some((weights[ci], specs[ci].f0, out_scale, m))
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+                    let mut fg = FoldGroup {
+                        ote,
+                        binner,
+                        gam: if keep_gam { gam } else { None },
+                        ridge: if keep_ridge { ridge } else { None },
+                        huber_ridge: if keep_huber_ridge { huber_ridge } else { None },
+                        logreg: if keep_logreg { logreg } else { None },
+                        softmax_ridge: if keep_softmax_ridge { softmax_ridge } else { None },
+                        models: kept_models,
+                        used_mask: Vec::new(),
+                        lin_used_mask: Vec::new(),
+                    };
+                    let mut umask = vec![false; fg.binner.n_features];
+                    let mut lmask = vec![false; fg.binner.n_features];
+                    for (_, _, _, m) in &fg.models {
+                        m.collect_feature_masks(&mut umask, &mut lmask);
+                    }
+                    fg.used_mask = umask;
+                    fg.lin_used_mask = lmask;
+                    fg
+                })
+                .collect()
+        }
+    };
 
     let mode_tag = match cfg.mode {
         AutoMode::Fast => "fast",
@@ -6519,5 +6846,54 @@ mod tests {
         assert!(AutoModel::fit_with(&x, &[false; 6], &y, AutoFitOptions::default(), &cfg).is_err());
         cfg.time_limit = Some(f64::NAN);
         assert!(AutoModel::fit_with(&x, &[false; 6], &y, AutoFitOptions::default(), &cfg).is_err());
+    }
+
+    #[test]
+    fn temporal_folds_refit_covers_latest_chunk() {
+        // Construct a 10-block temporal series where the 10th (latest) chunk shifts level by +5.0.
+        // Without a full-data refit, chunk 10 is never in any fold's training set, so predictions
+        // on a test point in the latest regime would stay near 0 instead of ~5.0.
+        let mut rng = Rng::new(4242);
+        let n_blocks = 10usize;
+        let per_block = 40usize;
+        let n = n_blocks * per_block;
+        let mut time = Vec::with_capacity(n);
+        let mut x0 = Vec::with_capacity(n);
+        let mut x1 = Vec::with_capacity(n);
+        let mut y = Vec::with_capacity(n);
+        for b in 0..n_blocks {
+            let level = if b == n_blocks - 1 { 5.0 } else { 0.0 };
+            for _ in 0..per_block {
+                time.push(b as f64);
+                let a = normal(&mut rng);
+                let c = normal(&mut rng);
+                x0.push(a);
+                x1.push(b as f64);
+                y.push(level + 0.5 * a + 0.1 * c);
+            }
+        }
+        let folds = make_temporal_folds(&time, 5).unwrap();
+        let mut cfg = AutoConfig::regression(AutoMode::Fast);
+        cfg.n_folds = 5;
+        // Heavy recency weight on the latest chunk so the refitted model tracks the +5.0 shift.
+        let weights: Vec<f64> = time
+            .iter()
+            .map(|&t| if t >= (n_blocks - 1) as f64 { 20.0 } else { 0.05 })
+            .collect();
+        let out = AutoModel::fit_with(
+            &[x0, x1],
+            &[false, false],
+            &y,
+            AutoFitOptions {
+                sample_weight: Some(&weights),
+                folds: Some(&folds),
+                ..Default::default()
+            },
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(out.model.folds.len(), 1, "expected single full-data refit FoldGroup for temporal folds");
+        let preds = out.model.predict(&[vec![0.0], vec![(n_blocks - 1) as f64]]).unwrap();
+        assert!(preds[0] > 3.5, "full-data refit did not learn latest chunk level: pred={:.3}", preds[0]);
     }
 }
