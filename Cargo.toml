@@ -1,6 +1,6 @@
 [package]
 name = "hyperbox"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 rust-version = "1.85"
 description = "Pure-Rust CPU gradient-boosted decision trees with zero-HPO auto-ensembling, linear leaves, heavy-tail heads, and swappable entity stores"
