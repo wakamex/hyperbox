@@ -75,6 +75,9 @@ pub struct AutoFitOptions<'a> {
     pub groups: Option<&'a [u64]>,
     pub sample_weight: Option<&'a [f64]>,
     pub folds: Option<&'a [(Vec<usize>, Vec<usize>)]>,
+    /// Optional caller-supplied base predictions (`n` elements, `Task::Regression` only).
+    /// When set, `AutoModel` fits on `y - init` so `oof` and `predict` return the additive residual.
+    pub init: Option<&'a [f64]>,
 }
 
 /// Output of [`AutoModel::fit_with`], including an explicit OOF coverage mask for custom partial-coverage folds.
@@ -372,6 +375,8 @@ pub struct AutoFitSummary {
     pub sd_over_rob: f64,
     pub two_sided_tail_ratio: f64,
     pub oof_error: f64,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub oof_cal_slope: Option<f64>,
     pub train_s: f64,
     pub total_trees: usize,
     pub total_nodes: usize,
@@ -641,6 +646,8 @@ pub struct AutoModel {
     #[cfg_attr(feature = "serde", serde(with = "crate::serde_util::f64_nonfinite"))]
     pub oof_error: f64,
     #[cfg_attr(feature = "serde", serde(default))]
+    pub oof_cal_slope: Option<f64>,
+    #[cfg_attr(feature = "serde", serde(default))]
     pub train_s: f64,
     /// OOF-calibrated softmax temperature (`>= 1.0`, `1.0` for regression/binary).
     pub temp: f64,
@@ -681,6 +688,7 @@ impl AutoModel {
             sd_over_rob: self.profile.sd_over_rob,
             two_sided_tail_ratio: self.profile.two_sided_tail_ratio,
             oof_error: self.oof_error,
+            oof_cal_slope: self.oof_cal_slope,
             train_s: self.train_s,
             total_trees: self.total_trees(),
             total_nodes: self.total_nodes(),
@@ -3651,6 +3659,32 @@ impl AutoModel {
         (&owned_folds, false)
     };
     let oof_covered = validate_fit_options(n, &opts, folds, custom_folds)?;
+    let _y_resid_storage: Vec<f64>;
+    let y_tr: &[f64] = if let Some(init) = opts.init {
+        if cfg.task != Task::Regression {
+            return Err(VgbtError::InvalidInput(
+                "AutoFitOptions.init is only supported for Task::Regression (use Model::fit_with for logit init)".into(),
+            ));
+        }
+        if init.len() != n {
+            return Err(VgbtError::DimensionMismatch {
+                context: "init",
+                expected: n,
+                got: init.len(),
+            });
+        }
+        for (idx, &v) in init.iter().enumerate() {
+            if !v.is_finite() {
+                return Err(VgbtError::InvalidInput(format!(
+                    "init must be finite (got {v} at row {idx})"
+                )));
+            }
+        }
+        _y_resid_storage = y_tr.iter().zip(init).map(|(&y, &b)| y - b).collect();
+        &_y_resid_storage
+    } else {
+        y_tr
+    };
 
     let t_start = Instant::now();
     let deadline = match cfg.time_limit {
@@ -4820,6 +4854,12 @@ impl AutoModel {
         }
     };
 
+    let oof_cal_slope = if cfg.task == Task::Regression {
+        compute_oof_cal_slope(y_eval, &ens_oof_eval, w_eval)
+    } else {
+        None
+    };
+
     let ens_oof = if full_coverage {
         ens_oof_eval
     } else {
@@ -5314,6 +5354,7 @@ impl AutoModel {
         profile,
         selected_configs,
         oof_error,
+        oof_cal_slope,
         train_s: t_start.elapsed().as_secs_f64(),
         temp,
         mode_tag,
@@ -5685,6 +5726,30 @@ impl AutoModel {
             .map(|(_, _, _, tm)| tm.base.total_nodes())
             .sum()
     }
+}
+
+fn compute_oof_cal_slope(y: &[f64], pred: &[f64], w: Option<&[f64]>) -> Option<f64> {
+    let (mut sw, mut sy, mut sp) = (0.0, 0.0, 0.0);
+    for i in 0..y.len() {
+        let wi = w.map_or(1.0, |ws| ws[i].max(0.0));
+        sw += wi;
+        sy += wi * y[i];
+        sp += wi * pred[i];
+    }
+    if sw <= 1e-12 {
+        return None;
+    }
+    let my = sy / sw;
+    let mp = sp / sw;
+    let (mut cov, mut var_p) = (0.0, 0.0);
+    for i in 0..y.len() {
+        let wi = w.map_or(1.0, |ws| ws[i].max(0.0));
+        let dy = y[i] - my;
+        let dp = pred[i] - mp;
+        cov += wi * dy * dp;
+        var_p += wi * dp * dp;
+    }
+    (var_p > 1e-18).then(|| cov / var_p)
 }
 
 #[cfg(test)]
@@ -6081,6 +6146,7 @@ mod tests {
                 groups: None,
                 sample_weight: Some(&w),
                 folds: Some(&folds),
+                ..Default::default()
             },
             &cfg,
         )
@@ -6294,6 +6360,7 @@ mod tests {
                 groups: Some(&groups),
                 sample_weight: Some(&sw),
                 folds: Some(&wf_folds),
+                ..Default::default()
             },
             &cfg,
         )
@@ -6895,5 +6962,50 @@ mod tests {
         assert_eq!(out.model.folds.len(), 1, "expected single full-data refit FoldGroup for temporal folds");
         let preds = out.model.predict(&[vec![0.0], vec![(n_blocks - 1) as f64]]).unwrap();
         assert!(preds[0] > 3.5, "full-data refit did not learn latest chunk level: pred={:.3}", preds[0]);
+    }
+
+    #[test]
+    fn auto_fit_with_init_and_oof_cal_slope() {
+        let mut rng = Rng::new(777);
+        let n = 400usize;
+        let x0: Vec<f64> = (0..n).map(|_| normal(&mut rng)).collect();
+        let x1: Vec<f64> = (0..n).map(|_| normal(&mut rng)).collect();
+        let init: Vec<f64> = x0.iter().map(|&a| 2.0 * a).collect();
+        let y: Vec<f64> = (0..n)
+            .map(|i| init[i] + 1.5 * x1[i].sin() + 0.1 * normal(&mut rng))
+            .collect();
+
+        let mut cfg = AutoConfig::regression(AutoMode::Fast);
+        cfg.n_folds = 4;
+        let out = AutoModel::fit_with(
+            &[x0.clone(), x1.clone()],
+            &[false, false],
+            &y,
+            AutoFitOptions {
+                init: Some(&init),
+                ..Default::default()
+            },
+            &cfg,
+        )
+        .unwrap();
+
+        let summary = out.model.fit_summary();
+        let slope = summary.oof_cal_slope.expect("regression summary must include oof_cal_slope");
+        assert!((slope - 1.0).abs() < 0.25, "unexpected calibration slope: {slope:.3}");
+
+        let pred_resid = out.model.predict(&[x0, x1]).unwrap();
+        let mse_total = y
+            .iter()
+            .zip(init.iter().zip(&pred_resid))
+            .map(|(&yi, (&b, &r))| (yi - (b + r)).powi(2))
+            .sum::<f64>()
+            / n as f64;
+        assert!(mse_total.sqrt() < 0.35, "init + residual rmse too high: {:.4}", mse_total.sqrt());
+
+        // Reject wrong-length or non-finite init, and non-regression tasks.
+        assert!(AutoModel::fit_with(&[vec![0.0; 10]], &[false], &vec![0.0; 10], AutoFitOptions { init: Some(&[0.0; 5]), ..Default::default() }, &cfg).is_err());
+        assert!(AutoModel::fit_with(&[vec![0.0; 10]], &[false], &vec![0.0; 10], AutoFitOptions { init: Some(&[f64::NAN; 10]), ..Default::default() }, &cfg).is_err());
+        let bin_cfg = AutoConfig::binary(AutoMode::Fast);
+        assert!(AutoModel::fit_with(&[vec![0.0; 20]], &[false], &vec![0.0; 20], AutoFitOptions { init: Some(&[0.0; 20]), ..Default::default() }, &bin_cfg).is_err());
     }
 }

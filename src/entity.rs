@@ -887,6 +887,7 @@ impl EntityStoreModel {
                 groups: opts.groups,
                 folds: Some(&fold_splits),
                 sample_weight: opts.sample_weight,
+                ..Default::default()
             };
             let out = AutoModel::fit_with(&x_cov, &is_cat_cov, y_tr, opts_cov, &cfg_cov)?;
             (Some(out.model), Vec::new(), out.oof)
@@ -1152,6 +1153,7 @@ impl EntityStoreModel {
             groups: groups_aug.as_deref(),
             folds: Some(&cap_splits),
             sample_weight: Some(&w_aug),
+            ..Default::default()
         };
         let f_cap = AutoModel::fit_with(&x_cap, &is_cat_cap, &y_aug, opts_cap, &cfg_cap)?.model;
 

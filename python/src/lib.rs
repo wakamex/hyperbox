@@ -188,6 +188,7 @@ impl PyAutoModel {
         groups = None,
         sample_weight = None,
         folds = None,
+        init = None,
         time_limit = None,
         n_jobs = None,
     ))]
@@ -211,6 +212,7 @@ impl PyAutoModel {
         groups: Option<PyReadonlyArray1<'py, u64>>,
         sample_weight: Option<PyReadonlyArray1<'py, f64>>,
         folds: Option<Vec<(Vec<usize>, Vec<usize>)>>,
+        init: Option<PyReadonlyArray1<'py, f64>>,
         time_limit: Option<f64>,
         n_jobs: Option<isize>,
     ) -> PyResult<(Self, Py<PyArray1<f64>>, Py<PyArray1<bool>>)> {
@@ -244,10 +246,12 @@ impl PyAutoModel {
         let y_slice = y.as_slice()?;
         let groups_slice = groups.as_ref().map(|g| g.as_slice()).transpose()?;
         let sw_slice = sample_weight.as_ref().map(|w| w.as_slice()).transpose()?;
+        let init_slice = init.as_ref().map(|v| v.as_slice()).transpose()?;
         let opts = AutoFitOptions {
             groups: groups_slice,
             sample_weight: sw_slice,
             folds: folds.as_deref(),
+            init: init_slice,
         };
 
         let fit_out = with_col_slices(&mat, |cols| {

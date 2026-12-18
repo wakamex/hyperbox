@@ -439,6 +439,23 @@ class TestHyperbox(unittest.TestCase):
         with self.assertRaises(ValueError):
             HyperboxClassifier(mode="fast").fit(X, y_cls, time_limit=float("nan"))
 
+    def test_init_margin_and_cal_slope(self) -> None:
+        rng = np.random.default_rng(23)
+        n = 160
+        X = rng.normal(size=(n, 3))
+        init = 2.0 * X[:, 0]
+        y = init + np.sin(X[:, 1]) + rng.normal(scale=0.1, size=n)
+
+        reg = HyperboxRegressor(mode="fast", n_folds=4).fit(X, y, init=init)
+        summary = reg.fit_summary()
+        self.assertIsNotNone(summary["oof_cal_slope"])
+        self.assertAlmostEqual(summary["oof_cal_slope"], 1.0, delta=0.35)
+        preds = init[:10] + reg.predict(X[:10])
+        self.assertLess(np.sqrt(np.mean((y[:10] - preds) ** 2)), 0.5)
+
+        with self.assertRaises(ValueError):
+            HyperboxRegressor(mode="fast").fit(X, y, init=init[:-1])
+
 
 if __name__ == "__main__":
     unittest.main()

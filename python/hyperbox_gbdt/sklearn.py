@@ -183,6 +183,7 @@ class HyperboxRegressor(_BaseHyperboxEstimator, RegressorMixin):
         groups: Any = None,
         time: Any = None,
         folds: Iterable[tuple[Iterable[int], Iterable[int]]] | None = None,
+        init: Any = None,
         time_limit: float | None = None,
     ) -> HyperboxRegressor:
         x_data, is_cat, schema = coerce_train_features(X, cat_features=self.cat_features)
@@ -202,6 +203,13 @@ class HyperboxRegressor(_BaseHyperboxEstimator, RegressorMixin):
 
         groups_arr = coerce_groups(groups, n_rows)
         sw_arr = coerce_sample_weight(sample_weight, n_rows)
+        init_arr = None
+        if init is not None:
+            init_arr = np.ascontiguousarray(to_numpy_1d(init), dtype=np.float64)
+            if init_arr.ndim != 1 or len(init_arr) != n_rows:
+                raise ValueError(
+                    f"init must be 1D of length {n_rows}, got shape {init_arr.shape}"
+                )
         folds_list = (
             make_temporal_folds(time, n_folds=self.n_folds, expected_len=n_rows)
             if time is not None
@@ -224,6 +232,7 @@ class HyperboxRegressor(_BaseHyperboxEstimator, RegressorMixin):
             groups=groups_arr,
             sample_weight=sw_arr,
             folds=folds_list,
+            init=init_arr,
             time_limit=resolved_tl,
             n_jobs=self.n_jobs,
         )
