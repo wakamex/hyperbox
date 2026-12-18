@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from time import monotonic as _monotonic
 from typing import Any, Iterable, Sequence
 
 import numpy as np
@@ -186,6 +187,7 @@ class HyperboxRegressor(_BaseHyperboxEstimator, RegressorMixin):
         init: Any = None,
         time_limit: float | None = None,
     ) -> HyperboxRegressor:
+        fit_t0 = _monotonic()
         x_data, is_cat, schema = coerce_train_features(X, cat_features=self.cat_features)
         n_rows = _n_rows_of(x_data)
         y_arr = np.ascontiguousarray(to_numpy_1d(y), dtype=np.float64)
@@ -216,6 +218,8 @@ class HyperboxRegressor(_BaseHyperboxEstimator, RegressorMixin):
             else coerce_folds(folds)
         )
 
+        rust_tl = None if resolved_tl is None else max(0.0, float(resolved_tl) - (_monotonic() - fit_t0))
+
         model, oof, oof_covered = _AutoModel.fit(
             x_data,
             is_cat,
@@ -233,7 +237,7 @@ class HyperboxRegressor(_BaseHyperboxEstimator, RegressorMixin):
             sample_weight=sw_arr,
             folds=folds_list,
             init=init_arr,
-            time_limit=resolved_tl,
+            time_limit=rust_tl,
             n_jobs=self.n_jobs,
         )
         self._model = model
@@ -286,6 +290,7 @@ class HyperboxClassifier(_BaseHyperboxEstimator, ClassifierMixin):
         folds: Iterable[tuple[Iterable[int], Iterable[int]]] | None = None,
         time_limit: float | None = None,
     ) -> HyperboxClassifier:
+        fit_t0 = _monotonic()
         x_data, is_cat, schema = coerce_train_features(X, cat_features=self.cat_features)
         n_rows = _n_rows_of(x_data)
         y_raw = to_numpy_1d(y)
@@ -323,6 +328,8 @@ class HyperboxClassifier(_BaseHyperboxEstimator, ClassifierMixin):
             else coerce_folds(folds)
         )
 
+        rust_tl = None if resolved_tl is None else max(0.0, float(resolved_tl) - (_monotonic() - fit_t0))
+
         model, oof, oof_covered = _AutoModel.fit(
             x_data,
             is_cat,
@@ -339,7 +346,7 @@ class HyperboxClassifier(_BaseHyperboxEstimator, ClassifierMixin):
             groups=groups_arr,
             sample_weight=sw_arr,
             folds=folds_list,
-            time_limit=resolved_tl,
+            time_limit=rust_tl,
             n_jobs=self.n_jobs,
         )
         self._model = model

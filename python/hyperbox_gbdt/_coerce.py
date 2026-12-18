@@ -104,6 +104,49 @@ def _sanitize_numeric_cat(arr: np.ndarray) -> np.ndarray:
     return out
 
 
+def _datetime64_to_epoch_seconds(arr: np.ndarray, *, is_cat: bool) -> np.ndarray:
+    """Convert a datetime64 array to float64 UTC epoch seconds with NaT mapped to NaN."""
+    dt = np.asarray(arr, dtype="datetime64[us]")
+    nat = np.isnat(dt)
+    out = dt.view(np.int64).astype(np.float64) / 1_000_000.0
+    if np.any(nat):
+        out[nat] = np.nan
+    out = np.ascontiguousarray(out, dtype=np.float64)
+    return _sanitize_numeric_cat(out) if is_cat else out
+
+
+def _pandas_datetime_to_epoch(series: Any, *, is_cat: bool) -> np.ndarray:
+    import pandas as pd
+
+    dtype = series.dtype
+    if isinstance(dtype, pd.DatetimeTZDtype) or getattr(dtype, "tz", None) is not None:
+        arr = series.dt.tz_convert("UTC").dt.tz_localize(None).to_numpy(dtype="datetime64[us]")
+    else:
+        arr = series.to_numpy(dtype="datetime64[us]")
+    return _datetime64_to_epoch_seconds(arr, is_cat=is_cat)
+
+
+def _polars_datetime_to_epoch(col: Any, *, is_cat: bool) -> np.ndarray:
+    import polars as pl
+
+    dtype = col.dtype
+    if isinstance(dtype, pl.Datetime) and dtype.time_zone is not None:
+        col = col.dt.convert_time_zone("UTC").dt.replace_time_zone(None)
+    arr = col.cast(pl.Datetime("us")).to_numpy()
+    return _datetime64_to_epoch_seconds(arr, is_cat=is_cat)
+
+
+def _pyarrow_datetime_to_epoch(col: Any, *, is_cat: bool) -> np.ndarray:
+    import pyarrow as pa
+
+    t = col.type
+    if pa.types.is_timestamp(t) and t.tz is not None:
+        arr = col.cast(pa.timestamp("us", tz="UTC")).to_numpy(zero_copy_only=False)
+    else:
+        arr = col.cast(pa.timestamp("us")).to_numpy(zero_copy_only=False)
+    return _datetime64_to_epoch_seconds(arr, is_cat=is_cat)
+
+
 def _is_missing_scalar(val: Any) -> bool:
     if val is None:
         return True
@@ -161,6 +204,17 @@ def _coerce_pandas_col_train(series: Any, explicit_cat: bool) -> tuple[np.ndarra
         out = np.where(codes >= 0, codes.astype(np.float64), np.nan)
         return np.ascontiguousarray(out, dtype=np.float64), True, cat_map
 
+    if isinstance(dtype, pd.ArrowDtype):
+        import pyarrow as pa
+
+        pa_type = dtype.pyarrow_dtype
+        if pa.types.is_timestamp(pa_type) or pa.types.is_date(pa_type):
+            arr = _pyarrow_datetime_to_epoch(series.array.__arrow_array__(), is_cat=explicit_cat)
+            return arr, explicit_cat, None
+
+    if isinstance(dtype, pd.DatetimeTZDtype) or pd.api.types.is_datetime64_any_dtype(dtype):
+        return _pandas_datetime_to_epoch(series, is_cat=explicit_cat), explicit_cat, None
+
     if pd.api.types.is_string_dtype(dtype) or dtype == object:
         arr, cat_map = _encode_strings_train(series.tolist())
         return arr, True, cat_map
@@ -212,6 +266,16 @@ def _coerce_pandas_col_predict(
             return np.ascontiguousarray(out, dtype=np.float64)
         return _encode_strings_predict(series.tolist(), cat_map)
 
+    if isinstance(dtype, pd.ArrowDtype):
+        import pyarrow as pa
+
+        pa_type = dtype.pyarrow_dtype
+        if pa.types.is_timestamp(pa_type) or pa.types.is_date(pa_type):
+            return _pyarrow_datetime_to_epoch(series.array.__arrow_array__(), is_cat=is_cat)
+
+    if isinstance(dtype, pd.DatetimeTZDtype) or pd.api.types.is_datetime64_any_dtype(dtype):
+        return _pandas_datetime_to_epoch(series, is_cat=is_cat)
+
     if pd.api.types.is_bool_dtype(dtype) or pd.api.types.is_numeric_dtype(dtype):
         arr = np.ascontiguousarray(
             series.to_numpy(dtype=np.float64, na_value=np.nan), dtype=np.float64
@@ -234,6 +298,9 @@ def _coerce_polars_col_train(col: Any, explicit_cat: bool) -> tuple[np.ndarray, 
         arr = np.ascontiguousarray(col.cast(pl.Float64).to_numpy(), dtype=np.float64)
         return arr, explicit_cat, None
 
+    if isinstance(dtype, pl.Datetime) or dtype == pl.Date:
+        return _polars_datetime_to_epoch(col, is_cat=explicit_cat), explicit_cat, None
+
     if isinstance(dtype, (pl.Categorical, pl.Enum)) or dtype in (pl.String, pl.Utf8):
         # Never use .to_physical() for Polars Categorical: physical u32 codes are per-Series.
         arr, cat_map = _encode_strings_train(col.cast(pl.String).to_list())
@@ -244,6 +311,9 @@ def _coerce_polars_col_train(col: Any, explicit_cat: bool) -> tuple[np.ndarray, 
         if explicit_cat:
             return _sanitize_numeric_cat(arr), True, None
         return arr, False, None
+
+    if isinstance(dtype, pl.Datetime) or dtype == pl.Date:
+        return _polars_datetime_to_epoch(col, is_cat=is_cat)
 
     if dtype == pl.Null:
         return np.full(len(col), np.nan, dtype=np.float64), explicit_cat, None
@@ -260,6 +330,9 @@ def _coerce_polars_col_predict(
     dtype = col.dtype
     if cat_map is not None:
         return _encode_strings_predict(col.cast(pl.String).to_list(), cat_map)
+
+    if isinstance(dtype, pl.Datetime) or dtype == pl.Date:
+        return _polars_datetime_to_epoch(col, is_cat=is_cat)
 
     if dtype == pl.Null:
         return np.full(len(col), np.nan, dtype=np.float64)
@@ -281,6 +354,9 @@ def _coerce_pyarrow_col_train(col: Any, explicit_cat: bool) -> tuple[np.ndarray,
         arr = col.cast(pa.float64()).to_numpy(zero_copy_only=False)
         return np.ascontiguousarray(arr, dtype=np.float64), explicit_cat, None
 
+    if pa.types.is_timestamp(t) or pa.types.is_date(t):
+        return _pyarrow_datetime_to_epoch(col, is_cat=explicit_cat), explicit_cat, None
+
     if (
         pa.types.is_string(t)
         or pa.types.is_large_string(t)
@@ -295,6 +371,9 @@ def _coerce_pyarrow_col_train(col: Any, explicit_cat: bool) -> tuple[np.ndarray,
         if explicit_cat:
             return _sanitize_numeric_cat(arr), True, None
         return arr, False, None
+
+    if pa.types.is_timestamp(t) or pa.types.is_date(t):
+        return _pyarrow_datetime_to_epoch(col, is_cat=is_cat)
 
     if pa.types.is_null(t):
         return np.full(len(col), np.nan, dtype=np.float64), explicit_cat, None
@@ -311,6 +390,9 @@ def _coerce_pyarrow_col_predict(
     t = col.type
     if cat_map is not None:
         return _encode_strings_predict(col.cast(pa.string()).to_pylist(), cat_map)
+
+    if pa.types.is_timestamp(t) or pa.types.is_date(t):
+        return _pyarrow_datetime_to_epoch(col, is_cat=is_cat)
 
     if pa.types.is_null(t):
         return np.full(len(col), np.nan, dtype=np.float64)

@@ -456,6 +456,107 @@ class TestHyperbox(unittest.TestCase):
         with self.assertRaises(ValueError):
             HyperboxRegressor(mode="fast").fit(X, y, init=init[:-1])
 
+    def test_datetime_coercion_all_backends(self) -> None:
+        import datetime as dt
+        import pandas as pd
+        import polars as pl
+        import pyarrow as pa
+        from hyperbox_gbdt._coerce import coerce_predict_features, coerce_train_features
+
+        d0 = dt.datetime(2020, 1, 1, 0, 0, 0)
+        d1 = dt.datetime(2020, 1, 2, 12, 0, 0)
+        exp0 = float(d0.replace(tzinfo=dt.timezone.utc).timestamp())
+        exp1 = float(d1.replace(tzinfo=dt.timezone.utc).timestamp())
+        exp1_date = float(dt.datetime(2020, 1, 2, 0, 0, 0, tzinfo=dt.timezone.utc).timestamp())
+
+        # Pandas: naive, tz-aware, ArrowDtype timestamp/date, NaT, explicit_cat
+        df_pd = pd.DataFrame(
+            {
+                "naive": pd.to_datetime([d0, d1, pd.NaT]),
+                "tz": pd.to_datetime([d0, d1, pd.NaT], utc=True).tz_convert("US/Eastern"),
+                "arrow_ts": pd.Series(
+                    pa.array([d0, d1, None], type=pa.timestamp("ms", tz="UTC")),
+                    dtype=pd.ArrowDtype(pa.timestamp("ms", tz="UTC")),
+                ),
+                "arrow_dt": pd.Series(
+                    pa.array([d0.date(), d1.date(), None], type=pa.date32()),
+                    dtype=pd.ArrowDtype(pa.date32()),
+                ),
+            }
+        )
+        cols, is_cat, schema = coerce_train_features(df_pd, cat_features=["naive"])
+        self.assertEqual(is_cat.tolist(), [True, False, False, False])
+        self.assertTrue(all(m is None for m in schema.cat_maps))
+        for j, e1 in [(0, exp1), (1, exp1), (2, exp1), (3, exp1_date)]:
+            self.assertAlmostEqual(cols[j][0], exp0, places=3)
+            self.assertAlmostEqual(cols[j][1], e1, places=3)
+            self.assertTrue(np.isnan(cols[j][2]))
+        pcols = coerce_predict_features(df_pd, schema)
+        for j in range(4):
+            np.testing.assert_allclose(pcols[j], cols[j], equal_nan=True)
+
+        # Polars: Datetime, Date, tz-aware Datetime
+        df_pl = pl.DataFrame(
+            {
+                "pl_ts": pl.Series([d0, d1, None], dtype=pl.Datetime("ms")),
+                "pl_tz": pl.Series([d0, d1, None], dtype=pl.Datetime("us")).dt.replace_time_zone("UTC").dt.convert_time_zone("Europe/Berlin"),
+                "pl_date": pl.Series([d0.date(), d1.date(), None], dtype=pl.Date),
+            }
+        )
+        cols_pl, is_cat_pl, schema_pl = coerce_train_features(df_pl)
+        self.assertEqual(is_cat_pl.tolist(), [False, False, False])
+        for j, e1 in [(0, exp1), (1, exp1), (2, exp1_date)]:
+            self.assertAlmostEqual(cols_pl[j][0], exp0, places=3)
+            self.assertAlmostEqual(cols_pl[j][1], e1, places=3)
+            self.assertTrue(np.isnan(cols_pl[j][2]))
+        pcols_pl = coerce_predict_features(df_pl, schema_pl)
+        for j in range(3):
+            np.testing.assert_allclose(pcols_pl[j], cols_pl[j], equal_nan=True)
+
+        # PyArrow: date32, date64, naive timestamp, tz-aware timestamp
+        tbl_pa = pa.table(
+            {
+                "pa_d32": pa.array([d0.date(), d1.date(), None], type=pa.date32()),
+                "pa_d64": pa.array([d0.date(), d1.date(), None], type=pa.date64()),
+                "pa_ts": pa.array([d0, d1, None], type=pa.timestamp("s")),
+                "pa_tz": pa.array([d0, d1, None], type=pa.timestamp("us", tz="UTC")),
+            }
+        )
+        cols_pa, is_cat_pa, schema_pa = coerce_train_features(tbl_pa)
+        self.assertEqual(is_cat_pa.tolist(), [False, False, False, False])
+        for j, e1 in [(0, exp1_date), (1, exp1_date), (2, exp1), (3, exp1)]:
+            self.assertAlmostEqual(cols_pa[j][0], exp0, places=3)
+            self.assertAlmostEqual(cols_pa[j][1], e1, places=3)
+            self.assertTrue(np.isnan(cols_pa[j][2]))
+        pcols_pa = coerce_predict_features(tbl_pa, schema_pa)
+        for j in range(4):
+            np.testing.assert_allclose(pcols_pa[j], cols_pa[j], equal_nan=True)
+
+    def test_datetime_temporal_split_and_012_compat(self) -> None:
+        import pandas as pd
+        from hyperbox_gbdt._coerce import CoercedSchema, coerce_predict_features
+
+        dates = pd.date_range("2020-01-01", periods=100, freq="D")
+        df_tr = pd.DataFrame({"dt": dates[:80], "x": np.linspace(0.0, 1.0, 80)})
+        y_tr = np.linspace(0.0, 8.0, 80) + 0.05 * np.sin(np.arange(80))
+        df_te = pd.DataFrame({"dt": dates[80:], "x": np.linspace(0.0, 1.0, 20)})
+
+        reg = HyperboxRegressor(mode="fast", n_folds=4).fit(df_tr, y_tr, time=df_tr["dt"])
+        preds = reg.predict(df_te)
+        # Future timestamps are ordered > train timestamps, so predictions must stay above early-train mean.
+        self.assertGreater(float(np.mean(preds)), float(np.mean(y_tr[:40])) + 1.0)
+
+        # 0.1.2 saved schema compatibility: cat_map present for a datetime column.
+        legacy_schema = CoercedSchema(
+            n_features=1,
+            feature_names=("dt",),
+            is_cat=np.array([True]),
+            cat_maps=({str(dates[0]): 0.0},),
+        )
+        out = coerce_predict_features(df_tr[["dt"]].iloc[:2], legacy_schema)
+        self.assertEqual(out[0][0], 0.0)
+        self.assertTrue(np.isnan(out[0][1]))
+
 
 if __name__ == "__main__":
     unittest.main()

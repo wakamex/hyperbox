@@ -377,6 +377,8 @@ pub struct AutoFitSummary {
     pub oof_error: f64,
     #[cfg_attr(feature = "serde", serde(default))]
     pub oof_cal_slope: Option<f64>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub full_refit_discarded: bool,
     pub train_s: f64,
     pub total_trees: usize,
     pub total_nodes: usize,
@@ -662,8 +664,15 @@ pub struct AutoModel {
     #[cfg_attr(feature = "serde", serde(default))]
     custom_folds: bool,
     #[cfg_attr(feature = "serde", serde(default))]
+    full_refit_discarded: bool,
+    #[cfg_attr(feature = "serde", serde(default))]
     chain_summaries: Vec<ChainSummary>,
     folds: Vec<FoldGroup>,
+}
+
+#[inline]
+fn refit_commit_allowed(planned_and_actual: &[(usize, usize)]) -> bool {
+    planned_and_actual.iter().all(|&(planned, actual)| actual >= planned)
 }
 
 impl AutoModel {
@@ -689,6 +698,7 @@ impl AutoModel {
             two_sided_tail_ratio: self.profile.two_sided_tail_ratio,
             oof_error: self.oof_error,
             oof_cal_slope: self.oof_cal_slope,
+            full_refit_discarded: self.full_refit_discarded,
             train_s: self.train_s,
             total_trees: self.total_trees(),
             total_nodes: self.total_nodes(),
@@ -4968,13 +4978,15 @@ impl AutoModel {
         }
     }
 
+    let mut full_refit_discarded = false;
     let fold_groups: Vec<FoldGroup> = {
         // When custom folds do not cover 100% of rows in training or have strongly unequal
         // training sizes (e.g. expanding-window temporal folds), averaging the K CV fold models
         // leaves the latest chunk out of every training set and gives stale early-prefix folds
         // equal weight. Refit the OOF-selected chains and weights once on 100% of the data using
-        // the round counts learned by the largest CV folds.
-        let needs_full_refit = if custom_folds && !fold_outs.is_empty() && !deadline.is_some_and(|dl| Instant::now() >= dl) {
+        // the round counts learned by the largest CV folds, committing only if every refit chain
+        // completes its planned rounds without deadline truncation.
+        let wants_full_refit = if custom_folds && !fold_outs.is_empty() {
             let mut tr_counts = vec![0usize; n];
             let mut min_tr = usize::MAX;
             let mut max_tr = 0usize;
@@ -4989,8 +5001,14 @@ impl AutoModel {
         } else {
             false
         };
+        let needs_full_refit = if wants_full_refit && deadline.is_some_and(|dl| Instant::now() >= dl) {
+            full_refit_discarded = true;
+            false
+        } else {
+            wants_full_refit
+        };
 
-        if needs_full_refit {
+        let refit_fg: Option<FoldGroup> = if needs_full_refit {
             let x_full0: Vec<Vec<f64>> = x_tr.iter().map(|s| s.to_vec()).collect();
             let x_empty0: Vec<Vec<f64>> = vec![Vec::new(); k];
             let f_seed = cfg.seed.wrapping_add(7919);
@@ -5067,7 +5085,7 @@ impl AutoModel {
             let top_half = &fold_order[fold_order.len() / 2..];
 
             let kept_indices: Vec<usize> = (0..m_cnt).filter(|&ci| weights[ci] > 0.0).collect();
-            let kept_models: Vec<(f64, F0Kind, f64, TailExtrapolatedModel)> = kept_indices
+            let (refit_rounds, kept_models): (Vec<(usize, usize)>, Vec<(f64, F0Kind, f64, TailExtrapolatedModel)>) = kept_indices
                 .par_iter()
                 .map(|&ci| {
                     let spec = &specs[ci];
@@ -5268,29 +5286,40 @@ impl AutoModel {
                             Task::Regression => unreachable!(),
                         }
                     };
-                    (weights[ci], spec.f0, out_scale, model)
+                    ((refit_r, model.base.trees.len()), (weights[ci], spec.f0, out_scale, model))
                 })
-                .collect();
+                .unzip();
 
-            let mut fg = FoldGroup {
-                ote,
-                binner,
-                gam: gam_pack.map(|(g, _, _)| g),
-                ridge: ridge_pack.map(|(r, _, _)| r),
-                huber_ridge: huber_ridge_pack.map(|(r, _, _)| r),
-                logreg: logreg_pack.map(|(l, _, _)| l),
-                softmax_ridge: softmax_pack.map(|(s, _, _)| s),
-                models: kept_models,
-                used_mask: Vec::new(),
-                lin_used_mask: Vec::new(),
-            };
-            let mut umask = vec![false; fg.binner.n_features];
-            let mut lmask = vec![false; fg.binner.n_features];
-            for (_, _, _, m) in &fg.models {
-                m.collect_feature_masks(&mut umask, &mut lmask);
+            if refit_commit_allowed(&refit_rounds) {
+                let mut fg = FoldGroup {
+                    ote,
+                    binner,
+                    gam: gam_pack.map(|(g, _, _)| g),
+                    ridge: ridge_pack.map(|(r, _, _)| r),
+                    huber_ridge: huber_ridge_pack.map(|(r, _, _)| r),
+                    logreg: logreg_pack.map(|(l, _, _)| l),
+                    softmax_ridge: softmax_pack.map(|(s, _, _)| s),
+                    models: kept_models,
+                    used_mask: Vec::new(),
+                    lin_used_mask: Vec::new(),
+                };
+                let mut umask = vec![false; fg.binner.n_features];
+                let mut lmask = vec![false; fg.binner.n_features];
+                for (_, _, _, m) in &fg.models {
+                    m.collect_feature_masks(&mut umask, &mut lmask);
+                }
+                fg.used_mask = umask;
+                fg.lin_used_mask = lmask;
+                Some(fg)
+            } else {
+                full_refit_discarded = true;
+                None
             }
-            fg.used_mask = umask;
-            fg.lin_used_mask = lmask;
+        } else {
+            None
+        };
+
+        if let Some(fg) = refit_fg {
             vec![fg]
         } else {
             fold_outs
@@ -5362,6 +5391,7 @@ impl AutoModel {
         resolved_huber_delta,
         weighted: opts.sample_weight.is_some(),
         custom_folds,
+        full_refit_discarded,
         chain_summaries,
         folds: fold_groups,
     };
@@ -7007,5 +7037,33 @@ mod tests {
         assert!(AutoModel::fit_with(&[vec![0.0; 10]], &[false], &vec![0.0; 10], AutoFitOptions { init: Some(&[f64::NAN; 10]), ..Default::default() }, &cfg).is_err());
         let bin_cfg = AutoConfig::binary(AutoMode::Fast);
         assert!(AutoModel::fit_with(&[vec![0.0; 20]], &[false], &vec![0.0; 20], AutoFitOptions { init: Some(&[0.0; 20]), ..Default::default() }, &bin_cfg).is_err());
+    }
+
+    #[test]
+    fn refit_commit_allowed_and_expired_deadline_preserves_fold_outs() {
+        assert!(refit_commit_allowed(&[(0, 0), (12, 12), (8, 9)]));
+        assert!(!refit_commit_allowed(&[(12, 12), (8, 2)]));
+
+        let n = 120usize;
+        let x: Vec<f64> = (0..n).map(|i| i as f64).collect();
+        let y: Vec<f64> = x.iter().map(|&v| 0.5 * v).collect();
+        let folds = make_temporal_folds(&x, 3).unwrap();
+        let mut cfg = AutoConfig::regression(AutoMode::Fast);
+        cfg.n_folds = 3;
+        cfg.time_limit = Some(0.0);
+        let out = AutoModel::fit_with(
+            &[x],
+            &[false],
+            &y,
+            AutoFitOptions {
+                folds: Some(&folds),
+                ..Default::default()
+            },
+            &cfg,
+        )
+        .unwrap();
+        let summary = out.model.fit_summary();
+        assert!(summary.full_refit_discarded, "expired deadline must preserve CV fold ensemble");
+        assert_eq!(out.model.folds.len(), 3);
     }
 }
