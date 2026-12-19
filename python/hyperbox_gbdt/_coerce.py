@@ -17,14 +17,27 @@ class CoercedSchema:
     feature_names: tuple[str, ...] | None
     is_cat: np.ndarray  # 1D bool array of shape (n_features,)
     cat_maps: tuple[dict[str, float] | None, ...]
+    datetime_cols: tuple[str, ...] = ()
+
+    def skip_smooth_cols(self) -> list[bool] | None:
+        """Mask over the model's expanded columns excluding each monotonic calendar year from F_0."""
+        if not self.datetime_cols or self.feature_names is None:
+            return None
+        mask: list[bool] = []
+        for name in self.feature_names:
+            mask += [part == "year" for part in _DATETIME_PARTS] if name in self.datetime_cols else [False]
+        return mask
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "n_features": self.n_features,
             "feature_names": list(self.feature_names) if self.feature_names is not None else None,
             "is_cat": [bool(x) for x in self.is_cat.tolist()],
             "cat_maps": [dict(m) if m is not None else None for m in self.cat_maps],
         }
+        if self.datetime_cols:
+            out["datetime_cols"] = list(self.datetime_cols)
+        return out
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> CoercedSchema:
@@ -37,6 +50,7 @@ class CoercedSchema:
                 {str(k): float(v) for k, v in m.items()} if m is not None else None
                 for m in data["cat_maps"]
             ),
+            datetime_cols=tuple(data.get("datetime_cols") or ()),
         )
 
 
@@ -104,6 +118,9 @@ def _sanitize_numeric_cat(arr: np.ndarray) -> np.ndarray:
     return out
 
 
+_DATETIME_PARTS = ("year", "month", "day", "dow", "hour")
+
+
 def _datetime64_to_epoch_seconds(arr: np.ndarray, *, is_cat: bool) -> np.ndarray:
     """Convert a datetime64 array to float64 UTC epoch seconds with NaT mapped to NaN."""
     dt = np.asarray(arr, dtype="datetime64[us]")
@@ -115,36 +132,67 @@ def _datetime64_to_epoch_seconds(arr: np.ndarray, *, is_cat: bool) -> np.ndarray
     return _sanitize_numeric_cat(out) if is_cat else out
 
 
-def _pandas_datetime_to_epoch(series: Any, *, is_cat: bool) -> np.ndarray:
+def _datetime64_to_calendar(arr: np.ndarray, *, is_cat: bool) -> list[np.ndarray]:
+    """Expand a UTC-naive datetime64 array into [year, month, day, dow, hour] float64 columns."""
+    dt = np.asarray(arr, dtype="datetime64[us]")
+    nat = np.isnat(dt)
+    has_nat = bool(np.any(nat))
+    days = dt.astype("datetime64[D]")
+    years_d = dt.astype("datetime64[Y]")
+    months_d = dt.astype("datetime64[M]")
+    parts = [
+        (years_d.view(np.int64) + 1970).astype(np.float64),
+        ((months_d.view(np.int64) % 12) + 1).astype(np.float64),
+        ((days - months_d.astype("datetime64[D]")).view(np.int64) + 1).astype(np.float64),
+        ((days.view(np.int64) + 3) % 7).astype(np.float64),
+        ((dt - days.astype("datetime64[us]")).view(np.int64) // 3_600_000_000).astype(np.float64),
+    ]
+    out: list[np.ndarray] = []
+    for p in parts:
+        if has_nat:
+            p[nat] = np.nan
+        c = np.ascontiguousarray(p, dtype=np.float64)
+        out.append(_sanitize_numeric_cat(c) if is_cat else c)
+    return out
+
+
+def _pandas_datetime_to_arr(series: Any) -> np.ndarray:
     import pandas as pd
 
     dtype = series.dtype
     if isinstance(dtype, pd.DatetimeTZDtype) or getattr(dtype, "tz", None) is not None:
-        arr = series.dt.tz_convert("UTC").dt.tz_localize(None).to_numpy(dtype="datetime64[us]")
-    else:
-        arr = series.to_numpy(dtype="datetime64[us]")
-    return _datetime64_to_epoch_seconds(arr, is_cat=is_cat)
+        return series.dt.tz_convert("UTC").dt.tz_localize(None).to_numpy(dtype="datetime64[us]")
+    return series.to_numpy(dtype="datetime64[us]")
 
 
-def _polars_datetime_to_epoch(col: Any, *, is_cat: bool) -> np.ndarray:
+def _polars_datetime_to_arr(col: Any) -> np.ndarray:
     import polars as pl
 
     dtype = col.dtype
     if isinstance(dtype, pl.Datetime) and dtype.time_zone is not None:
         col = col.dt.convert_time_zone("UTC").dt.replace_time_zone(None)
-    arr = col.cast(pl.Datetime("us")).to_numpy()
-    return _datetime64_to_epoch_seconds(arr, is_cat=is_cat)
+    return col.cast(pl.Datetime("us")).to_numpy()
 
 
-def _pyarrow_datetime_to_epoch(col: Any, *, is_cat: bool) -> np.ndarray:
+def _pyarrow_datetime_to_arr(col: Any) -> np.ndarray:
     import pyarrow as pa
 
     t = col.type
     if pa.types.is_timestamp(t) and t.tz is not None:
-        arr = col.cast(pa.timestamp("us", tz="UTC")).to_numpy(zero_copy_only=False)
-    else:
-        arr = col.cast(pa.timestamp("us")).to_numpy(zero_copy_only=False)
-    return _datetime64_to_epoch_seconds(arr, is_cat=is_cat)
+        return col.cast(pa.timestamp("us", tz="UTC")).to_numpy(zero_copy_only=False)
+    return col.cast(pa.timestamp("us")).to_numpy(zero_copy_only=False)
+
+
+def _pandas_datetime_to_epoch(series: Any, *, is_cat: bool) -> np.ndarray:
+    return _datetime64_to_epoch_seconds(_pandas_datetime_to_arr(series), is_cat=is_cat)
+
+
+def _polars_datetime_to_epoch(col: Any, *, is_cat: bool) -> np.ndarray:
+    return _datetime64_to_epoch_seconds(_polars_datetime_to_arr(col), is_cat=is_cat)
+
+
+def _pyarrow_datetime_to_epoch(col: Any, *, is_cat: bool) -> np.ndarray:
+    return _datetime64_to_epoch_seconds(_pyarrow_datetime_to_arr(col), is_cat=is_cat)
 
 
 def _is_missing_scalar(val: Any) -> bool:
@@ -187,7 +235,11 @@ def _encode_strings_predict(values: Iterable[Any], cat_map: dict[str, float]) ->
     return np.asarray(out, dtype=np.float64)
 
 
-def _coerce_pandas_col_train(series: Any, explicit_cat: bool) -> tuple[np.ndarray, bool, dict[str, float] | None]:
+# (values, is_cat, cat_map), where a datetime column's values are its list of calendar parts.
+TrainColumn = tuple[np.ndarray | list[np.ndarray], bool, dict[str, float] | None]
+
+
+def _coerce_pandas_col_train(series: Any, explicit_cat: bool) -> TrainColumn:
     import pandas as pd
 
     dtype = series.dtype
@@ -209,11 +261,11 @@ def _coerce_pandas_col_train(series: Any, explicit_cat: bool) -> tuple[np.ndarra
 
         pa_type = dtype.pyarrow_dtype
         if pa.types.is_timestamp(pa_type) or pa.types.is_date(pa_type):
-            arr = _pyarrow_datetime_to_epoch(series.array.__arrow_array__(), is_cat=explicit_cat)
-            return arr, explicit_cat, None
+            arrs = _datetime64_to_calendar(_pyarrow_datetime_to_arr(series.array.__arrow_array__()), is_cat=explicit_cat)
+            return arrs, explicit_cat, None
 
     if isinstance(dtype, pd.DatetimeTZDtype) or pd.api.types.is_datetime64_any_dtype(dtype):
-        return _pandas_datetime_to_epoch(series, is_cat=explicit_cat), explicit_cat, None
+        return _datetime64_to_calendar(_pandas_datetime_to_arr(series), is_cat=explicit_cat), explicit_cat, None
 
     if pd.api.types.is_string_dtype(dtype) or dtype == object:
         arr, cat_map = _encode_strings_train(series.tolist())
@@ -290,7 +342,7 @@ def _coerce_pandas_col_predict(
     )
 
 
-def _coerce_polars_col_train(col: Any, explicit_cat: bool) -> tuple[np.ndarray, bool, dict[str, float] | None]:
+def _coerce_polars_col_train(col: Any, explicit_cat: bool) -> TrainColumn:
     import polars as pl
 
     dtype = col.dtype
@@ -299,7 +351,7 @@ def _coerce_polars_col_train(col: Any, explicit_cat: bool) -> tuple[np.ndarray, 
         return arr, explicit_cat, None
 
     if isinstance(dtype, pl.Datetime) or dtype == pl.Date:
-        return _polars_datetime_to_epoch(col, is_cat=explicit_cat), explicit_cat, None
+        return _datetime64_to_calendar(_polars_datetime_to_arr(col), is_cat=explicit_cat), explicit_cat, None
 
     if isinstance(dtype, (pl.Categorical, pl.Enum)) or dtype in (pl.String, pl.Utf8):
         # Never use .to_physical() for Polars Categorical: physical u32 codes are per-Series.
@@ -311,9 +363,6 @@ def _coerce_polars_col_train(col: Any, explicit_cat: bool) -> tuple[np.ndarray, 
         if explicit_cat:
             return _sanitize_numeric_cat(arr), True, None
         return arr, False, None
-
-    if isinstance(dtype, pl.Datetime) or dtype == pl.Date:
-        return _polars_datetime_to_epoch(col, is_cat=is_cat)
 
     if dtype == pl.Null:
         return np.full(len(col), np.nan, dtype=np.float64), explicit_cat, None
@@ -346,7 +395,7 @@ def _coerce_polars_col_predict(
     )
 
 
-def _coerce_pyarrow_col_train(col: Any, explicit_cat: bool) -> tuple[np.ndarray, bool, dict[str, float] | None]:
+def _coerce_pyarrow_col_train(col: Any, explicit_cat: bool) -> TrainColumn:
     import pyarrow as pa
 
     t = col.type
@@ -355,7 +404,7 @@ def _coerce_pyarrow_col_train(col: Any, explicit_cat: bool) -> tuple[np.ndarray,
         return np.ascontiguousarray(arr, dtype=np.float64), explicit_cat, None
 
     if pa.types.is_timestamp(t) or pa.types.is_date(t):
-        return _pyarrow_datetime_to_epoch(col, is_cat=explicit_cat), explicit_cat, None
+        return _datetime64_to_calendar(_pyarrow_datetime_to_arr(col), is_cat=explicit_cat), explicit_cat, None
 
     if (
         pa.types.is_string(t)
@@ -371,9 +420,6 @@ def _coerce_pyarrow_col_train(col: Any, explicit_cat: bool) -> tuple[np.ndarray,
         if explicit_cat:
             return _sanitize_numeric_cat(arr), True, None
         return arr, False, None
-
-    if pa.types.is_timestamp(t) or pa.types.is_date(t):
-        return _pyarrow_datetime_to_epoch(col, is_cat=is_cat)
 
     if pa.types.is_null(t):
         return np.full(len(col), np.nan, dtype=np.float64), explicit_cat, None
@@ -412,6 +458,44 @@ def _coerce_pyarrow_col_predict(
     )
 
 
+def _build_df_train_schema(
+    names: tuple[str, ...], columns: list[TrainColumn]
+) -> tuple[list[np.ndarray], np.ndarray, CoercedSchema]:
+    cols: list[np.ndarray] = []
+    expanded_is_cat: list[bool] = []
+    for values, is_cat, _ in columns:
+        parts = values if isinstance(values, list) else [values]
+        cols.extend(parts)
+        expanded_is_cat.extend([is_cat] * len(parts))
+    schema = CoercedSchema(
+        n_features=len(names),
+        feature_names=names,
+        is_cat=np.asarray([is_cat for _, is_cat, _ in columns], dtype=bool),
+        cat_maps=tuple(cat_map for _, _, cat_map in columns),
+        datetime_cols=tuple(
+            name for name, (values, _, _) in zip(names, columns) if isinstance(values, list)
+        ),
+    )
+    return cols, np.asarray(expanded_is_cat, dtype=bool), schema
+
+
+def _pandas_expand_datetime(series: Any, is_cat: bool) -> list[np.ndarray]:
+    import pandas as pd
+
+    dtype = series.dtype
+    if isinstance(dtype, pd.ArrowDtype):
+        return _datetime64_to_calendar(_pyarrow_datetime_to_arr(series.array.__arrow_array__()), is_cat=is_cat)
+    return _datetime64_to_calendar(_pandas_datetime_to_arr(series), is_cat=is_cat)
+
+
+def _polars_expand_datetime(col: Any, is_cat: bool) -> list[np.ndarray]:
+    return _datetime64_to_calendar(_polars_datetime_to_arr(col), is_cat=is_cat)
+
+
+def _pyarrow_expand_datetime(col: Any, is_cat: bool) -> list[np.ndarray]:
+    return _datetime64_to_calendar(_pyarrow_datetime_to_arr(col), is_cat=is_cat)
+
+
 def coerce_train_features(
     X: Any,
     cat_features: Sequence[int | str] | np.ndarray | None = None,
@@ -423,41 +507,21 @@ def coerce_train_features(
             raise ValueError("Duplicate column names in X are not supported")
         n_features = len(feature_names)
         cat_indices = _resolve_cat_indices(cat_features, n_features, feature_names)
-        cols: list[np.ndarray] = []
-        is_cat = np.zeros(n_features, dtype=bool)
-        cat_maps: list[dict[str, float] | None] = []
-        for i in range(n_features):
-            arr, c_flag, c_map = _coerce_pandas_col_train(X.iloc[:, i], i in cat_indices)
-            cols.append(arr)
-            is_cat[i] = c_flag
-            cat_maps.append(c_map)
-        schema = CoercedSchema(
-            n_features=n_features,
-            feature_names=feature_names,
-            is_cat=is_cat,
-            cat_maps=tuple(cat_maps),
-        )
-        return cols, is_cat, schema
+        raw_results = [
+            _coerce_pandas_col_train(X.iloc[:, i], i in cat_indices)
+            for i in range(n_features)
+        ]
+        return _build_df_train_schema(feature_names, raw_results)
 
     if _is_polars_df(X):
         feature_names = tuple(X.columns)
         n_features = len(feature_names)
         cat_indices = _resolve_cat_indices(cat_features, n_features, feature_names)
-        cols = []
-        is_cat = np.zeros(n_features, dtype=bool)
-        cat_maps = []
-        for i, name in enumerate(feature_names):
-            arr, c_flag, c_map = _coerce_polars_col_train(X.get_column(name), i in cat_indices)
-            cols.append(arr)
-            is_cat[i] = c_flag
-            cat_maps.append(c_map)
-        schema = CoercedSchema(
-            n_features=n_features,
-            feature_names=feature_names,
-            is_cat=is_cat,
-            cat_maps=tuple(cat_maps),
-        )
-        return cols, is_cat, schema
+        raw_results = [
+            _coerce_polars_col_train(X.get_column(name), i in cat_indices)
+            for i, name in enumerate(feature_names)
+        ]
+        return _build_df_train_schema(feature_names, raw_results)
 
     if _is_pyarrow_table(X):
         feature_names = tuple(X.column_names)
@@ -465,21 +529,11 @@ def coerce_train_features(
             raise ValueError("Duplicate column names in X are not supported")
         n_features = len(feature_names)
         cat_indices = _resolve_cat_indices(cat_features, n_features, feature_names)
-        cols = []
-        is_cat = np.zeros(n_features, dtype=bool)
-        cat_maps = []
-        for i in range(n_features):
-            arr, c_flag, c_map = _coerce_pyarrow_col_train(X.column(i), i in cat_indices)
-            cols.append(arr)
-            is_cat[i] = c_flag
-            cat_maps.append(c_map)
-        schema = CoercedSchema(
-            n_features=n_features,
-            feature_names=feature_names,
-            is_cat=is_cat,
-            cat_maps=tuple(cat_maps),
-        )
-        return cols, is_cat, schema
+        raw_results = [
+            _coerce_pyarrow_col_train(X.column(i), i in cat_indices)
+            for i in range(n_features)
+        ]
+        return _build_df_train_schema(feature_names, raw_results)
 
     # NumPy array / array-like fallback
     arr = np.asarray(X)
@@ -592,39 +646,59 @@ def _reorder_dataframe_cols(
     return order
 
 
+def _coerce_df_predict(
+    col_names: tuple[str, ...],
+    get_col: Any,
+    coerce_col: Any,
+    expand_dt_col: Any,
+    schema: CoercedSchema,
+) -> list[np.ndarray]:
+    out: list[np.ndarray] = []
+    for i, pos in enumerate(_reorder_dataframe_cols(col_names, schema)):
+        is_cat = bool(schema.is_cat[i])
+        if col_names[pos] in schema.datetime_cols:
+            out.extend(expand_dt_col(get_col(pos), is_cat))
+        else:
+            out.append(coerce_col(get_col(pos), is_cat, schema.cat_maps[i]))
+    return out
+
+
 def coerce_predict_features(
     X: Any, schema: CoercedSchema
 ) -> list[np.ndarray] | np.ndarray:
     """Coerce prediction features using a previously fitted CoercedSchema."""
     if _is_pandas_df(X):
         col_names = tuple(str(c) for c in X.columns)
-        order = _reorder_dataframe_cols(col_names, schema)
-        return [
-            _coerce_pandas_col_predict(
-                X.iloc[:, pos], bool(schema.is_cat[i]), schema.cat_maps[i]
-            )
-            for i, pos in enumerate(order)
-        ]
+        return _coerce_df_predict(
+            col_names,
+            lambda pos: X.iloc[:, pos],
+            _coerce_pandas_col_predict,
+            _pandas_expand_datetime,
+            schema,
+        )
 
     if _is_polars_df(X):
         col_names = tuple(X.columns)
-        order = _reorder_dataframe_cols(col_names, schema)
-        return [
-            _coerce_polars_col_predict(
-                X.get_column(col_names[pos]), bool(schema.is_cat[i]), schema.cat_maps[i]
-            )
-            for i, pos in enumerate(order)
-        ]
+        return _coerce_df_predict(
+            col_names,
+            lambda pos: X.get_column(col_names[pos]),
+            _coerce_polars_col_predict,
+            _polars_expand_datetime,
+            schema,
+        )
 
     if _is_pyarrow_table(X):
         col_names = tuple(X.column_names)
-        order = _reorder_dataframe_cols(col_names, schema)
-        return [
-            _coerce_pyarrow_col_predict(
-                X.column(pos), bool(schema.is_cat[i]), schema.cat_maps[i]
-            )
-            for i, pos in enumerate(order)
-        ]
+        return _coerce_df_predict(
+            col_names,
+            lambda pos: X.column(pos),
+            _coerce_pyarrow_col_predict,
+            _pyarrow_expand_datetime,
+            schema,
+        )
+
+    if schema.datetime_cols:
+        raise ValueError("Model was fitted on datetime columns; X must be a DataFrame or Table")
 
     arr = np.asarray(X)
     if arr.dtype.kind in ("U", "S") and isinstance(X, (list, tuple)):

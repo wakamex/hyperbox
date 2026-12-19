@@ -78,6 +78,52 @@ pub struct AutoFitOptions<'a> {
     /// Optional caller-supplied base predictions (`n` elements, `Task::Regression` only).
     /// When set, `AutoModel` fits on `y - init` so `oof` and `predict` return the additive residual.
     pub init: Option<&'a [f64]>,
+    /// Optional per-column mask (`true` = exclude from smooth `F_0` models, e.g. raw epoch timestamps).
+    pub skip_smooth_cols: Option<&'a [bool]>,
+}
+
+/// Training cells (`rows * columns`) held by concurrently fitted folds, about 6 GB of fold copies and histograms.
+const MAX_FOLD_CELLS_IN_FLIGHT: usize = 160_000_000;
+
+/// Folds to fit at once: all of them when they fit the memory budget, otherwise equal-sized batches.
+fn folds_per_batch(n: usize, k: usize, n_folds: usize) -> usize {
+    if k > 4096 {
+        return 1;
+    }
+    let fit = (MAX_FOLD_CELLS_IN_FLIGHT / n.saturating_mul(k).max(1)).clamp(1, n_folds.max(1));
+    n_folds.div_ceil(n_folds.div_ceil(fit).max(1)).max(1)
+}
+
+/// Map `f(index, item, batch_deadline)` over `items` in order, `per_batch` at a time.
+/// Each batch gets an equal share of the time left, so late folds are not starved by early ones.
+fn map_fold_batches<I: Send, T: Send>(
+    items: impl IntoIterator<Item = I>,
+    per_batch: usize,
+    deadline: Option<Instant>,
+    f: impl Fn(usize, I, Option<Instant>) -> T + Sync,
+) -> Vec<T> {
+    let items: Vec<(usize, I)> = items.into_iter().enumerate().collect();
+    let n_batches = items.len().div_ceil(per_batch);
+    let mut out = Vec::with_capacity(items.len());
+    let mut rest = items.into_iter();
+    for b in 0..n_batches {
+        let batch: Vec<(usize, I)> = rest.by_ref().take(per_batch).collect();
+        let batch_deadline = deadline.map(|dl| {
+            let now = Instant::now();
+            now + dl.saturating_duration_since(now) / (n_batches - b) as u32
+        });
+        out.par_extend(batch.into_par_iter().map(|(i, item)| f(i, item, batch_deadline)));
+    }
+    out
+}
+
+fn resolve_skip_smooth(skip: Option<&[bool]>, total_cols: usize) -> Option<Vec<bool>> {
+    skip.map(|s| {
+        let mut out = Vec::with_capacity(total_cols);
+        out.extend_from_slice(&s[..s.len().min(total_cols)]);
+        out.resize(total_cols, false);
+        out
+    })
 }
 
 /// Output of [`AutoModel::fit_with`], including an explicit OOF coverage mask for custom partial-coverage folds.
@@ -427,8 +473,8 @@ impl HighCardOteEncoder {
     }
 
     fn fit_transform(
-        x_tr: &[Vec<f64>],
-        x_va: &[Vec<f64>],
+        x_tr: Vec<Vec<f64>>,
+        x_va: Vec<Vec<f64>>,
         is_cat: &[bool],
         high_mask: &[bool],
         y_tr: &[f64],
@@ -437,7 +483,7 @@ impl HighCardOteEncoder {
         let n_tr = y_tr.len();
         let n_va = x_va.first().map_or(0, Vec::len);
         if !high_mask.iter().any(|&h| h) {
-            return (None, x_tr.to_vec(), x_va.to_vec(), is_cat.to_vec());
+            return (None, x_tr, x_va, is_cat.to_vec());
         }
 
         let prior_mean = y_tr.iter().sum::<f64>() / n_tr.max(1) as f64;
@@ -463,14 +509,13 @@ impl HighCardOteEncoder {
         let mut out_cat = Vec::with_capacity(x_tr.len());
         let mut enc_cols = Vec::new();
 
-        for j in 0..x_tr.len() {
+        for (j, (col_tr, col_va)) in x_tr.into_iter().zip(x_va).enumerate() {
             if !high_mask[j] {
-                out_tr.push(x_tr[j].clone());
-                out_va.push(x_va[j].clone());
+                out_tr.push(col_tr);
+                out_va.push(col_va);
                 out_cat.push(is_cat[j]);
                 continue;
             }
-            let col_tr = &x_tr[j];
             let mut enc_tr = vec![0.0; n_tr];
             for perm in &perms {
                 let mut map: BTreeMap<u64, (f64, usize)> = BTreeMap::new();
@@ -501,7 +546,7 @@ impl HighCardOteEncoder {
                 .collect();
             let enc_va: Vec<f64> = (0..n_va)
                 .map(|i| {
-                    let v = x_va[j][i];
+                    let v = col_va[i];
                     if !v.is_finite() {
                         prior_mean
                     } else {
@@ -517,7 +562,7 @@ impl HighCardOteEncoder {
                 .collect();
             let freq_va: Vec<f64> = (0..n_va)
                 .map(|i| {
-                    let v = x_va[j][i];
+                    let v = col_va[i];
                     if !v.is_finite() { 0.0 } else { full_map.get(&canonical_bits(v)).map_or(0.0, |x| x.1) }
                 })
                 .collect();
@@ -3729,7 +3774,8 @@ impl AutoModel {
         }
     }
     let w = pred_width(cfg.task);
-    let fold_inner_seq = rayon::current_num_threads() <= folds.len() * 2;
+    let per_batch = folds_per_batch(n, k, folds.len());
+    let fold_inner_seq = per_batch > 1 && rayon::current_num_threads() <= per_batch * 2;
 
     let resolved_huber_delta: Option<f64> = if cfg.task == Task::Regression {
         match cfg.regression_loss {
@@ -3756,10 +3802,8 @@ impl AutoModel {
         let probe_l2 = !matches!(cfg.regression_loss, RegressionLoss::PseudoHuber { .. });
         let probe_huber = resolved_huber_delta.is_some();
         let h_delta = resolved_huber_delta.unwrap_or(1.0);
-        pre_f0s = folds
-            .par_iter()
-            .enumerate()
-            .map(|(fi, (tr_idx, va_idx))| {
+        let run_pre_f0 = |fi: usize, (tr_idx, va_idx): &(Vec<usize>, Vec<usize>), _: Option<Instant>| {
+            crate::with_inner_seq(fold_inner_seq, || {
                 let x_f_tr = slice_cols(x_tr, tr_idx);
                 let x_f_va = slice_cols(x_tr, va_idx);
                 let y_f_tr = slice_vec(y_tr, tr_idx);
@@ -3770,6 +3814,7 @@ impl AutoModel {
                     groups: g_f_tr.as_deref(),
                     sample_weight: w_f_tr.as_deref(),
                     seed: f_seed,
+                    skip_cols: opts.skip_smooth_cols,
                 };
                 let rg_l2 = if probe_l2 {
                     let rg = RidgeModel::fit_with(&x_f_tr, is_cat, &y_f_tr, sopts);
@@ -3789,7 +3834,8 @@ impl AutoModel {
                 };
                 (rg_l2, rg_hb)
             })
-            .collect();
+        };
+        pre_f0s = map_fold_batches(folds, per_batch, None, run_pre_f0);
 
         // Compute weighted OOF SNR strictly over oof_covered rows.
         let mut w_tot = 0.0;
@@ -3965,7 +4011,8 @@ impl AutoModel {
                              w_f_va: Option<&[f64]>,
                              gam_pack: &Option<(SplineGamModel, Vec<f64>, Vec<f64>)>,
                              ridge_pack: &Option<(RidgeModel, Vec<f64>, Vec<f64>)>,
-                             huber_ridge_pack: &Option<(RidgeModel, Vec<f64>, Vec<f64>)>|
+                             huber_ridge_pack: &Option<(RidgeModel, Vec<f64>, Vec<f64>)>,
+                             deadline: Option<Instant>|
      -> (f64, TailExtrapolatedModel, Vec<f64>) {
         let mut mcfg = spec.cfg.clone();
         let spec_seed_off = spec.cfg.seed.wrapping_sub(42);
@@ -4156,11 +4203,8 @@ impl AutoModel {
 
     let mut fold_outs: Vec<FoldFitOut> = if two_stage_best {
         // Stage A: fit folds' smoothers, binners, and base chains once.
-        let mut staged: Vec<StagedFold> = folds
-            .par_iter()
-            .zip(pre_f0_opts.par_iter_mut())
-            .enumerate()
-            .map(|(fi, ((tr_idx, va_idx), pre_f0))| crate::with_inner_seq(fold_inner_seq, || {
+        let run_staged = |fi: usize, ((tr_idx, va_idx), pre_f0): (&(Vec<usize>, Vec<usize>), &mut PreF0), deadline: Option<Instant>| {
+            crate::with_inner_seq(fold_inner_seq, || {
                 let x_f_tr0 = slice_cols(x_tr, tr_idx);
                 let x_f_va0 = slice_cols(x_tr, va_idx);
                 let y_f_tr = slice_vec(y_tr, tr_idx);
@@ -4173,17 +4217,19 @@ impl AutoModel {
                     .map_or(va_idx.len() as f64, |ws| ws.iter().map(|&v| v.max(0.0)).sum());
                 let f_seed = cfg.seed.wrapping_add(99 + fi as u64 * 17);
                 let (ote, x_f_tr, x_f_va, cat_use) = HighCardOteEncoder::fit_transform(
-                    &x_f_tr0,
-                    &x_f_va0,
+                    x_f_tr0,
+                    x_f_va0,
                     is_cat,
                     &high_card_mask,
                     &y_f_tr,
                     f_seed,
                 );
+                let skip_smooth_use = resolve_skip_smooth(opts.skip_smooth_cols, cat_use.len());
                 let smooth_opts = SmoothOptions {
                     groups: g_f_tr.as_deref(),
                     sample_weight: w_f_tr.as_deref(),
                     seed: f_seed,
+                    skip_cols: skip_smooth_use.as_deref(),
                 };
                 let gam_pack = if need_gam {
                     let gam = SplineGamModel::fit_with(&x_f_tr, &cat_use, &y_f_tr, smooth_opts);
@@ -4221,6 +4267,8 @@ impl AutoModel {
                 let binner = Binner::fit_with_categorical(&x_f_tr, &cat_use);
                 let d_tr = binner.apply(&x_f_tr);
                 let d_va = binner.apply(&x_f_va);
+                drop(x_f_tr);
+                drop(x_f_va);
                 let mut models = Vec::with_capacity(m_cnt + 10);
                 let mut p_vas = Vec::with_capacity(m_cnt + 10);
                 for (ci, spec) in specs.iter().enumerate() {
@@ -4238,6 +4286,7 @@ impl AutoModel {
                         &gam_pack,
                         &ridge_pack,
                         &huber_ridge_pack,
+                        deadline,
                     );
                     models.push((os, m));
                     p_vas.push(pv);
@@ -4261,8 +4310,10 @@ impl AutoModel {
                     models,
                     p_vas,
                 }
-            }))
-            .collect();
+            })
+        };
+        let mut staged: Vec<StagedFold> =
+            map_fold_batches(folds.iter().zip(pre_f0_opts.iter_mut()), per_batch, deadline, run_staged);
 
         // Measure nonlinear OOF SNR across the fitted base chains (zero extra compute).
         // Accumulate null baselines over the exact same fold validation rows as mse1/ph1.
@@ -4333,29 +4384,31 @@ impl AutoModel {
         // Stage B: fit Best's chosen expansion chains reusing already-prepared fold state.
         let extra_slice = &specs[ci_base..];
         if !extra_slice.is_empty() {
-            staged.par_iter_mut().for_each(|fo| {
-            crate::with_inner_seq(fold_inner_seq, || {
-                for (off, spec) in extra_slice.iter().enumerate() {
-                    let (os, m, pv) = fit_one_reg_chain(
-                        spec,
-                        fo.fi,
-                        ci_base + off,
-                        fo.tr_len,
-                        &fo.d_tr,
-                        &fo.d_va,
-                        &fo.y_f_tr,
-                        &fo.y_f_va,
-                        fo.w_f_tr.as_deref(),
-                        fo.w_f_va.as_deref(),
-                        &fo.gam_pack,
-                        &fo.ridge_pack,
-                        &fo.huber_ridge_pack,
-                    );
-                    fo.models.push((os, m));
-                    fo.p_vas.push(pv);
-                }
-            });
-            });
+            let run_extra = |_: usize, fo: &mut StagedFold, deadline: Option<Instant>| {
+                crate::with_inner_seq(fold_inner_seq, || {
+                    for (off, spec) in extra_slice.iter().enumerate() {
+                        let (os, m, pv) = fit_one_reg_chain(
+                            spec,
+                            fo.fi,
+                            ci_base + off,
+                            fo.tr_len,
+                            &fo.d_tr,
+                            &fo.d_va,
+                            &fo.y_f_tr,
+                            &fo.y_f_va,
+                            fo.w_f_tr.as_deref(),
+                            fo.w_f_va.as_deref(),
+                            &fo.gam_pack,
+                            &fo.ridge_pack,
+                            &fo.huber_ridge_pack,
+                            deadline,
+                        );
+                        fo.models.push((os, m));
+                        fo.p_vas.push(pv);
+                    }
+                });
+            };
+            map_fold_batches(&mut staged, per_batch, deadline, run_extra);
         }
 
         staged
@@ -4377,11 +4430,8 @@ impl AutoModel {
             })
             .collect()
     } else {
-        folds
-            .par_iter()
-            .zip(pre_f0_opts.par_iter_mut())
-            .enumerate()
-            .map(|(fi, ((tr_idx, va_idx), pre_f0))| crate::with_inner_seq(fold_inner_seq, || {
+        let run_fold = |fi: usize, ((tr_idx, va_idx), pre_f0): (&(Vec<usize>, Vec<usize>), &mut PreF0), deadline: Option<Instant>| {
+            crate::with_inner_seq(fold_inner_seq, || {
                 let x_f_tr0 = slice_cols(x_tr, tr_idx);
                 let x_f_va0 = slice_cols(x_tr, va_idx);
                 let y_f_tr = slice_vec(y_tr, tr_idx);
@@ -4395,18 +4445,20 @@ impl AutoModel {
                 let f_seed = cfg.seed.wrapping_add(99 + fi as u64 * 17);
 
                 let (ote, x_f_tr, x_f_va, cat_use) = HighCardOteEncoder::fit_transform(
-                    &x_f_tr0,
-                    &x_f_va0,
+                    x_f_tr0,
+                    x_f_va0,
                     is_cat,
                     &high_card_mask,
                     &y_f_tr,
                     f_seed,
                 );
 
+                let skip_smooth_use = resolve_skip_smooth(opts.skip_smooth_cols, cat_use.len());
                 let smooth_opts = SmoothOptions {
                     groups: g_f_tr.as_deref(),
                     sample_weight: w_f_tr.as_deref(),
                     seed: f_seed,
+                    skip_cols: skip_smooth_use.as_deref(),
                 };
                 let gam_pack = if need_gam {
                     let gam = SplineGamModel::fit_with(&x_f_tr, &cat_use, &y_f_tr, smooth_opts);
@@ -4471,6 +4523,8 @@ impl AutoModel {
                 let binner = Binner::fit_with_categorical(&x_f_tr, &cat_use);
                 let d_tr = binner.apply(&x_f_tr);
                 let d_va = binner.apply(&x_f_va);
+                drop(x_f_tr);
+                drop(x_f_va);
 
                 let cls_base_h = match cfg.task {
                     Task::Regression => 1.0,
@@ -4501,6 +4555,7 @@ impl AutoModel {
                             &gam_pack,
                             &ridge_pack,
                             &huber_ridge_pack,
+                            deadline,
                         )
                     } else {
                         let mut mcfg = spec.cfg.clone();
@@ -4647,8 +4702,9 @@ impl AutoModel {
                     models,
                     p_vas,
                 )
-            }))
-            .collect()
+            })
+        };
+        map_fold_batches(folds.iter().zip(pre_f0_opts.iter_mut()), per_batch, deadline, run_fold)
     };
 
     // Exact K-fold pooled OOF backward-scan prefix truncation for Fast and Standard regression
@@ -5013,17 +5069,19 @@ impl AutoModel {
             let x_empty0: Vec<Vec<f64>> = vec![Vec::new(); k];
             let f_seed = cfg.seed.wrapping_add(7919);
             let (ote, x_full, _, cat_use) = HighCardOteEncoder::fit_transform(
-                &x_full0,
-                &x_empty0,
+                x_full0,
+                x_empty0,
                 is_cat,
                 &high_card_mask,
                 y_tr,
                 f_seed,
             );
+            let skip_smooth_use = resolve_skip_smooth(opts.skip_smooth_cols, cat_use.len());
             let smooth_opts = SmoothOptions {
                 groups: opts.groups,
                 sample_weight: opts.sample_weight,
                 seed: f_seed,
+                skip_cols: skip_smooth_use.as_deref(),
             };
             let gam_pack = if keep_gam {
                 let gam = SplineGamModel::fit_with(&x_full, &cat_use, y_tr, smooth_opts);
@@ -5068,6 +5126,7 @@ impl AutoModel {
 
             let binner = Binner::fit_with_categorical(&x_full, &cat_use);
             let d_full = binner.apply(&x_full);
+            drop(x_full);
             let cls_base_h = match cfg.task {
                 Task::Regression => 1.0,
                 Task::Binary => {
@@ -5784,6 +5843,23 @@ fn compute_oof_cal_slope(y: &[f64], pred: &[f64], w: Option<&[f64]>) -> Option<f
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn fold_batches_bound_memory_keep_order_and_share_time() {
+        use super::{folds_per_batch, map_fold_batches};
+        use std::time::{Duration, Instant};
+        assert_eq!(folds_per_batch(1_000_000, 20, 8), 8);
+        assert_eq!(folds_per_batch(1_000_000, 40, 8), 4);
+        assert_eq!(folds_per_batch(1_000_000, 500, 8), 1);
+        assert_eq!(folds_per_batch(1_000, 5_000, 8), 1);
+
+        let start = Instant::now();
+        let end = start + Duration::from_secs(80);
+        let out = map_fold_batches(0..8, 2, Some(end), |i, item, dl| (i, item, dl.unwrap()));
+        assert!(out.iter().enumerate().all(|(i, o)| o.0 == i && o.1 == i));
+        assert!(out[0].2 < start + Duration::from_secs(40), "first batch must leave time for later ones");
+        assert!(out[7].2 <= end);
+    }
+
     use super::*;
 
     fn normal(rng: &mut Rng) -> f64 {

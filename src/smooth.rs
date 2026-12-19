@@ -24,11 +24,13 @@ pub struct SmoothOptions<'a> {
     pub sample_weight: Option<&'a [f64]>,
     /// RNG seed for inner CV splits (defaults to `42`).
     pub seed: u64,
+    /// Optional per-column mask (`true` = exclude from smooth `F_0`, e.g. raw epoch timestamps).
+    pub skip_cols: Option<&'a [bool]>,
 }
 
 impl Default for SmoothOptions<'_> {
     fn default() -> Self {
-        Self { groups: None, sample_weight: None, seed: 42 }
+        Self { groups: None, sample_weight: None, seed: 42, skip_cols: None }
     }
 }
 
@@ -581,6 +583,7 @@ impl RidgeModel {
         is_cat: &[bool],
         y: &[f64],
         seed: u64,
+        skip_cols: Option<&[bool]>,
     ) -> Self {
         let n = y.len();
         let y_mean = y.iter().sum::<f64>() / n.max(1) as f64;
@@ -589,7 +592,7 @@ impl RidgeModel {
         let mut sd = Vec::new();
         let mut z_cols: Vec<Vec<f64>> = Vec::new();
         for (j, col) in cols.iter().enumerate() {
-            if is_cat[j] {
+            if is_cat[j] || skip_cols.is_some_and(|s| s.get(j).copied().unwrap_or(false)) {
                 continue;
             }
             if let Some((m, s, z)) = standardize_col(col) {
@@ -945,7 +948,7 @@ impl RidgeModel {
         let groups = opts.groups;
         let seed = opts.seed;
         if weights.is_none() && groups.is_none() {
-            return Self::fit_gcv_unweighted(cols, is_cat, y, seed);
+            return Self::fit_gcv_unweighted(cols, is_cat, y, seed, opts.skip_cols);
         }
         let n = y.len();
         let w_at = |i: usize| -> f64 { weights.map_or(1.0, |ws| ws[i].max(0.0)) };
@@ -963,7 +966,7 @@ impl RidgeModel {
         let mut sd = Vec::new();
         let mut z_cols: Vec<Vec<f64>> = Vec::new();
         for (j, col) in cols.iter().enumerate() {
-            if is_cat[j] {
+            if is_cat[j] || opts.skip_cols.is_some_and(|s| s.get(j).copied().unwrap_or(false)) {
                 continue;
             }
             if let Some((m, s, z)) = standardize_col_weighted(col, weights) {
@@ -1276,7 +1279,7 @@ impl RidgeModel {
         let mut sd = Vec::new();
         let mut z_cols: Vec<Vec<f64>> = Vec::new();
         for (j, col) in cols.iter().enumerate() {
-            if is_cat[j] {
+            if is_cat[j] || opts.skip_cols.is_some_and(|s| s.get(j).copied().unwrap_or(false)) {
                 continue;
             }
             if let Some((m, s, z)) = standardize_col_weighted(col, weights) {
@@ -1568,8 +1571,13 @@ impl SplineGamModel {
         // Select up to GAM_MAX_TERMS usable numeric features on the inner training split only:
         // when n_num <= 32 this keeps every usable numeric column; above 32 it ranks columns by
         // one-pass univariate penalized-spline variance reduction (capturing non-monotone curves).
+        let excluded: Vec<bool> = is_cat
+            .iter()
+            .enumerate()
+            .map(|(j, &c)| c || opts.skip_cols.is_some_and(|s| s.get(j).copied().unwrap_or(false)))
+            .collect();
         let active_feats =
-            Self::select_top_features(&x_in_tr, is_cat, &y_in_tr, w_in_tr.as_deref(), GAM_MAX_TERMS);
+            Self::select_top_features(&x_in_tr, &excluded, &y_in_tr, w_in_tr.as_deref(), GAM_MAX_TERMS);
         if active_feats.is_empty() {
             return Self { intercept: y_mean, terms: Vec::new() };
         }
@@ -1682,14 +1690,14 @@ impl SplineGamModel {
 
     fn select_top_features(
         cols: &[Vec<f64>],
-        is_cat: &[bool],
+        excluded: &[bool],
         y: &[f64],
         row_w: Option<&[f64]>,
         max_terms: usize,
     ) -> Vec<usize> {
         let n = y.len();
         let max_knots = (n / 40).clamp(4, 12);
-        let numeric_candidates: Vec<usize> = (0..cols.len()).filter(|&j| !is_cat[j]).collect();
+        let numeric_candidates: Vec<usize> = (0..cols.len()).filter(|&j| !excluded[j]).collect();
         if numeric_candidates.len() <= max_terms {
             return numeric_candidates;
         }
@@ -2043,6 +2051,9 @@ impl LogisticRidgeModel {
         };
 
         for (j, col) in cols.iter().enumerate() {
+            if opts.skip_cols.is_some_and(|s| s.get(j).copied().unwrap_or(false)) {
+                continue;
+            }
             if is_cat[j] {
                 if !include_cat {
                     continue;
@@ -2458,6 +2469,9 @@ impl SoftmaxRidgeModel {
 
         let mut cands: Vec<(SoftmaxColSpec, Vec<f64>, f64)> = Vec::new();
         for (j, col) in cols.iter().enumerate() {
+            if opts.skip_cols.is_some_and(|s| s.get(j).copied().unwrap_or(false)) {
+                continue;
+            }
             if !is_cat[j] {
                 if let Some((m, s, z)) = standardize_col(col) {
                     let sc = score_tr(&z);
@@ -2608,6 +2622,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn skipped_columns_do_not_influence_any_smoother() {
+        let n = 400;
+        let x0: Vec<f64> = (0..n).map(|i| ((i * 37) % 101) as f64 / 50.0).collect();
+        let x1: Vec<f64> = (0..n).map(|i| i as f64).collect();
+        let y: Vec<f64> = (0..n).map(|i| x0[i] + 0.1 * x1[i]).collect();
+        let yb: Vec<f64> = y.iter().map(|&v| f64::from(v > 20.0)).collect();
+        let cols = vec![x0.clone(), x1];
+        let moved = vec![x0, vec![1e6; n]];
+        let is_cat = [false, false];
+        let skip = [false, true];
+        let opts = SmoothOptions { skip_cols: Some(&skip), ..Default::default() };
+        let gam = SplineGamModel::fit_with(&cols, &is_cat, &y, opts);
+        assert_eq!(gam.predict(&cols), gam.predict(&moved));
+        let ridge = RidgeModel::fit_with(&cols, &is_cat, &y, opts);
+        assert_eq!(ridge.predict(&cols), ridge.predict(&moved));
+        let huber = RidgeModel::fit_huber_with(&cols, &is_cat, &y, 1.0, opts);
+        assert_eq!(huber.predict(&cols), huber.predict(&moved));
+        let logistic = LogisticRidgeModel::fit_with(&cols, &is_cat, &yb, true, opts);
+        assert_eq!(logistic.predict_logits(&cols), logistic.predict_logits(&moved));
+        let softmax = SoftmaxRidgeModel::fit_with(&cols, &is_cat, &yb, 2, opts);
+        assert_eq!(softmax.predict_logits(&cols), softmax.predict_logits(&moved));
+    }
+
+    #[test]
     fn ridge_scales_past_256_via_cg_and_matches_dense_and_null_fallback() {
         let mut rng = Rng::new(42);
         let n = 400usize;
@@ -2746,7 +2784,7 @@ mod tests {
             &cols,
             &is_cat,
             &y,
-            SmoothOptions { sample_weight: Some(&w1), groups: Some(&groups), seed: 42 },
+            SmoothOptions { sample_weight: Some(&w1), groups: Some(&groups), seed: 42, ..Default::default() },
         );
         let p1 = m1.predict(&cols);
         assert!(p1.iter().all(|v| v.is_finite()));
@@ -2758,7 +2796,7 @@ mod tests {
             &cols,
             &is_cat,
             &y,
-            SmoothOptions { sample_weight: Some(&w1000), groups: Some(&groups), seed: 42 },
+            SmoothOptions { sample_weight: Some(&w1000), groups: Some(&groups), seed: 42, ..Default::default() },
         );
         let p1000 = m1000.predict(&cols);
         let scale_diff = p1.iter().zip(&p1000).map(|(a, b)| (a - b).abs()).fold(0.0f64, f64::max);
@@ -2946,7 +2984,7 @@ mod tests {
             &is_cat,
             &y,
             delta,
-            SmoothOptions { sample_weight: Some(&w), groups: Some(&groups), seed: 42 },
+            SmoothOptions { sample_weight: Some(&w), groups: Some(&groups), seed: 42, ..Default::default() },
         );
         assert!(m_new.best_lam.is_finite());
         let (mut b_end_ref, mut c_end_ref) = (y_loc, vec![0.0; pp]);

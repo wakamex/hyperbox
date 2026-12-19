@@ -191,6 +191,7 @@ impl PyAutoModel {
         init = None,
         time_limit = None,
         n_jobs = None,
+        skip_smooth_cols = None,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn fit<'py>(
@@ -215,6 +216,7 @@ impl PyAutoModel {
         init: Option<PyReadonlyArray1<'py, f64>>,
         time_limit: Option<f64>,
         n_jobs: Option<isize>,
+        skip_smooth_cols: Option<Vec<bool>>,
     ) -> PyResult<(Self, Py<PyArray1<f64>>, Py<PyArray1<bool>>)> {
         let task_parsed = parse_task(task, n_classes)?;
         let mode_parsed = parse_mode(mode)?;
@@ -252,6 +254,7 @@ impl PyAutoModel {
             sample_weight: sw_slice,
             folds: folds.as_deref(),
             init: init_slice,
+            skip_smooth_cols: skip_smooth_cols.as_deref(),
         };
 
         let fit_out = with_col_slices(&mat, |cols| {

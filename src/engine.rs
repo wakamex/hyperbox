@@ -6015,12 +6015,8 @@ impl TrainWorkspace {
             let max_tile = (Self::TILE_BYTES / (stride * 4)).clamp(1024, 32_768).min(n_rows_cap.max(1));
             (Vec::new(), Vec::new(), vec![0.0f32; max_tile * stride])
         };
-        let mut hist_pool = Vec::with_capacity(pool_cap);
-        let mut free_hists = Vec::with_capacity(pool_cap);
-        for s in 0..pool_cap {
-            hist_pool.push(NodeHist::new(n_feats_cap, out_dim, dim, const_hess));
-            free_hists.push(pool_cap - 1 - s);
-        }
+        let hist_pool = Vec::with_capacity(pool_cap);
+        let free_hists = Vec::with_capacity(pool_cap);
         Self {
             row_idx: Vec::with_capacity(n_rows_cap),
             row_scratch: vec![0u32; n_rows_cap],

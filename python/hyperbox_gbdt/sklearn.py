@@ -239,6 +239,7 @@ class HyperboxRegressor(_BaseHyperboxEstimator, RegressorMixin):
             init=init_arr,
             time_limit=rust_tl,
             n_jobs=self.n_jobs,
+            skip_smooth_cols=schema.skip_smooth_cols(),
         )
         self._model = model
         self._store_schema_attrs(schema)
@@ -348,6 +349,7 @@ class HyperboxClassifier(_BaseHyperboxEstimator, ClassifierMixin):
             folds=folds_list,
             time_limit=rust_tl,
             n_jobs=self.n_jobs,
+            skip_smooth_cols=schema.skip_smooth_cols(),
         )
         self._model = model
         self._store_schema_attrs(schema)

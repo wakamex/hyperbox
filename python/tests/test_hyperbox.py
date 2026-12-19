@@ -456,18 +456,26 @@ class TestHyperbox(unittest.TestCase):
         with self.assertRaises(ValueError):
             HyperboxRegressor(mode="fast").fit(X, y, init=init[:-1])
 
+    @unittest.skipUnless(
+        HAS_PANDAS and HAS_POLARS and HAS_PYARROW,
+        "pandas, polars, and pyarrow required",
+    )
     def test_datetime_coercion_all_backends(self) -> None:
         import datetime as dt
-        import pandas as pd
-        import polars as pl
-        import pyarrow as pa
         from hyperbox_gbdt._coerce import coerce_predict_features, coerce_train_features
 
         d0 = dt.datetime(2020, 1, 1, 0, 0, 0)
         d1 = dt.datetime(2020, 1, 2, 12, 0, 0)
-        exp0 = float(d0.replace(tzinfo=dt.timezone.utc).timestamp())
-        exp1 = float(d1.replace(tzinfo=dt.timezone.utc).timestamp())
-        exp1_date = float(dt.datetime(2020, 1, 2, 0, 0, 0, tzinfo=dt.timezone.utc).timestamp())
+        exp0 = [2020.0, 1.0, 1.0, 2.0, 0.0]
+        exp1_ts = [2020.0, 1.0, 2.0, 3.0, 12.0]
+        exp1_dt = [2020.0, 1.0, 2.0, 3.0, 0.0]
+
+        def check_expanded(cols_list, offset: int, exp1: list[float]) -> None:
+            for p_idx in range(5):
+                col = cols_list[offset + p_idx]
+                self.assertEqual(col[0], exp0[p_idx])
+                self.assertEqual(col[1], exp1[p_idx])
+                self.assertTrue(np.isnan(col[2]))
 
         # Pandas: naive, tz-aware, ArrowDtype timestamp/date, NaT, explicit_cat
         df_pd = pd.DataFrame(
@@ -485,14 +493,16 @@ class TestHyperbox(unittest.TestCase):
             }
         )
         cols, is_cat, schema = coerce_train_features(df_pd, cat_features=["naive"])
-        self.assertEqual(is_cat.tolist(), [True, False, False, False])
+        self.assertEqual(len(cols), 20)
+        self.assertEqual(is_cat.tolist(), [True] * 5 + [False] * 15)
         self.assertTrue(all(m is None for m in schema.cat_maps))
-        for j, e1 in [(0, exp1), (1, exp1), (2, exp1), (3, exp1_date)]:
-            self.assertAlmostEqual(cols[j][0], exp0, places=3)
-            self.assertAlmostEqual(cols[j][1], e1, places=3)
-            self.assertTrue(np.isnan(cols[j][2]))
-        pcols = coerce_predict_features(df_pd, schema)
-        for j in range(4):
+        self.assertEqual(schema.datetime_cols, ("naive", "tz", "arrow_ts", "arrow_dt"))
+        for col_idx, exp1 in [(0, exp1_ts), (1, exp1_ts), (2, exp1_ts), (3, exp1_dt)]:
+            check_expanded(cols, col_idx * 5, exp1)
+        # Reordered columns + schema JSON roundtrip at predict time.
+        pcols = coerce_predict_features(df_pd[["arrow_dt", "tz", "naive", "arrow_ts"]], schema.from_dict(schema.to_dict()))
+        self.assertEqual(len(pcols), 20)
+        for j in range(20):
             np.testing.assert_allclose(pcols[j], cols[j], equal_nan=True)
 
         # Polars: Datetime, Date, tz-aware Datetime
@@ -504,13 +514,12 @@ class TestHyperbox(unittest.TestCase):
             }
         )
         cols_pl, is_cat_pl, schema_pl = coerce_train_features(df_pl)
-        self.assertEqual(is_cat_pl.tolist(), [False, False, False])
-        for j, e1 in [(0, exp1), (1, exp1), (2, exp1_date)]:
-            self.assertAlmostEqual(cols_pl[j][0], exp0, places=3)
-            self.assertAlmostEqual(cols_pl[j][1], e1, places=3)
-            self.assertTrue(np.isnan(cols_pl[j][2]))
+        self.assertEqual(len(cols_pl), 15)
+        self.assertEqual(is_cat_pl.tolist(), [False] * 15)
+        for col_idx, exp1 in [(0, exp1_ts), (1, exp1_ts), (2, exp1_dt)]:
+            check_expanded(cols_pl, col_idx * 5, exp1)
         pcols_pl = coerce_predict_features(df_pl, schema_pl)
-        for j in range(3):
+        for j in range(15):
             np.testing.assert_allclose(pcols_pl[j], cols_pl[j], equal_nan=True)
 
         # PyArrow: date32, date64, naive timestamp, tz-aware timestamp
@@ -523,17 +532,16 @@ class TestHyperbox(unittest.TestCase):
             }
         )
         cols_pa, is_cat_pa, schema_pa = coerce_train_features(tbl_pa)
-        self.assertEqual(is_cat_pa.tolist(), [False, False, False, False])
-        for j, e1 in [(0, exp1_date), (1, exp1_date), (2, exp1), (3, exp1)]:
-            self.assertAlmostEqual(cols_pa[j][0], exp0, places=3)
-            self.assertAlmostEqual(cols_pa[j][1], e1, places=3)
-            self.assertTrue(np.isnan(cols_pa[j][2]))
+        self.assertEqual(len(cols_pa), 20)
+        self.assertEqual(is_cat_pa.tolist(), [False] * 20)
+        for col_idx, exp1 in [(0, exp1_dt), (1, exp1_dt), (2, exp1_ts), (3, exp1_ts)]:
+            check_expanded(cols_pa, col_idx * 5, exp1)
         pcols_pa = coerce_predict_features(tbl_pa, schema_pa)
-        for j in range(4):
+        for j in range(20):
             np.testing.assert_allclose(pcols_pa[j], cols_pa[j], equal_nan=True)
 
+    @unittest.skipUnless(HAS_PANDAS, "pandas not installed")
     def test_datetime_temporal_split_and_012_compat(self) -> None:
-        import pandas as pd
         from hyperbox_gbdt._coerce import CoercedSchema, coerce_predict_features
 
         dates = pd.date_range("2020-01-01", periods=100, freq="D")
@@ -546,6 +554,13 @@ class TestHyperbox(unittest.TestCase):
         # Future timestamps are ordered > train timestamps, so predictions must stay above early-train mean.
         self.assertGreater(float(np.mean(preds)), float(np.mean(y_tr[:40])) + 1.0)
 
+        self.assertEqual(reg.n_features_in_, 2)
+        self.assertEqual(list(reg.feature_names_in_), ["dt", "x"])
+        loaded = HyperboxRegressor.from_json(reg.to_json())
+        np.testing.assert_allclose(loaded.predict(df_te[["x", "dt"]]), preds, rtol=1e-12)
+        with self.assertRaisesRegex(ValueError, "datetime columns"):
+            reg.predict(np.zeros((2, 2)))
+
         # 0.1.2 saved schema compatibility: cat_map present for a datetime column.
         legacy_schema = CoercedSchema(
             n_features=1,
@@ -556,6 +571,26 @@ class TestHyperbox(unittest.TestCase):
         out = coerce_predict_features(df_tr[["dt"]].iloc[:2], legacy_schema)
         self.assertEqual(out[0][0], 0.0)
         self.assertTrue(np.isnan(out[0][1]))
+
+    @unittest.skipUnless(HAS_PANDAS, "pandas not installed")
+    def test_datetime_parts_do_not_collide_with_user_columns(self) -> None:
+        from hyperbox_gbdt._coerce import coerce_predict_features, coerce_train_features
+
+        df = pd.DataFrame({"d": pd.to_datetime(["2020-01-01", "2021-01-01"]), "d__year": [7.0, 8.0]})
+        cols, _, schema = coerce_train_features(df)
+        self.assertEqual(schema.skip_smooth_cols(), [True, False, False, False, False, False])
+        pcols = coerce_predict_features(df, schema)
+        self.assertEqual(cols[5].tolist(), [7.0, 8.0])
+        self.assertEqual(pcols[5].tolist(), [7.0, 8.0])
+
+    @unittest.skipUnless(HAS_PYARROW, "pyarrow not installed")
+    def test_pyarrow_null_and_fallback_columns(self) -> None:
+        from hyperbox_gbdt._coerce import coerce_train_features
+
+        tbl = pa.table({"null": pa.nulls(2), "time": pa.array([1, 2], pa.time32("s"))})
+        cols, is_cat, _ = coerce_train_features(tbl)
+        self.assertTrue(np.isnan(cols[0]).all())
+        self.assertEqual(is_cat.tolist(), [False, True])
 
 
 if __name__ == "__main__":
