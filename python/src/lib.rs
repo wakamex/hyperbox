@@ -255,6 +255,7 @@ impl PyAutoModel {
             folds: folds.as_deref(),
             init: init_slice,
             skip_smooth_cols: skip_smooth_cols.as_deref(),
+            ..Default::default()
         };
 
         let fit_out = with_col_slices(&mat, |cols| {

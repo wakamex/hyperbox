@@ -80,6 +80,17 @@ pub struct AutoFitOptions<'a> {
     pub init: Option<&'a [f64]>,
     /// Optional per-column mask (`true` = exclude from smooth `F_0` models, e.g. raw epoch timestamps).
     pub skip_smooth_cols: Option<&'a [bool]>,
+    /// Optional per-fold values for the last `e` numeric columns of `x`, one `(train_cols, val_cols)`
+    /// pair per custom fold (requires `folds`). Inside fold `fi`, column `k - e + c` takes
+    /// `train_cols[c]` (`tr_idx.len()` values) on training rows and `val_cols[c]` (`va_idx.len()` values)
+    /// on validation rows; `predict` (and any full refit) uses the columns in `x`. Use it for stacked
+    /// features computed out of fold, so a fold never sees values fitted on its own validation rows.
+    pub fold_cols: Option<&'a [(Vec<Vec<f64>>, Vec<Vec<f64>>)]>,
+    /// Optional per-fold base predictions `(init_tr, init_va)`, one pair per custom fold (requires
+    /// `folds` and `init`, `Task::Regression` only). Fold `fi` fits on `y - init_tr` and is scored
+    /// against `y - init_va`, so `oof` holds residuals of the per-fold base; any full refit uses
+    /// `y - init`, and `predict` returns the residual to add to the caller's full-model base.
+    pub fold_init: Option<&'a [(Vec<f64>, Vec<f64>)]>,
 }
 
 /// Training cells (`rows * columns`) held by concurrently fitted folds, about 6 GB of fold copies and histograms.
@@ -1151,6 +1162,59 @@ fn validate_fit_options(
         ));
     }
     Ok(oof_covered)
+}
+
+/// Check `fold_cols` and `fold_init` against the custom folds; returns the number of per-fold columns.
+fn validate_fold_inputs(
+    k: usize,
+    is_cat: &[bool],
+    opts: &AutoFitOptions<'_>,
+    folds: &[(Vec<usize>, Vec<usize>)],
+    custom_folds: bool,
+    task: Task,
+) -> Result<usize, VgbtError> {
+    let bad = |m: String| Err(VgbtError::InvalidInput(m));
+    if (opts.fold_cols.is_some() || opts.fold_init.is_some()) && !custom_folds {
+        return bad("fold_cols and fold_init require custom folds".into());
+    }
+    let mut e = 0;
+    if let Some(fc) = opts.fold_cols {
+        if fc.len() != folds.len() {
+            return Err(VgbtError::DimensionMismatch { context: "fold_cols", expected: folds.len(), got: fc.len() });
+        }
+        e = fc[0].0.len();
+        if e == 0 || e > k {
+            return bad(format!("fold_cols must replace between 1 and {k} columns (got {e})"));
+        }
+        if is_cat[k - e..].iter().any(|&c| c) {
+            return bad("fold_cols columns must be numeric".into());
+        }
+        for (fi, ((tr, va), (ctr, cva))) in folds.iter().zip(fc).enumerate() {
+            if ctr.len() != e || cva.len() != e {
+                return bad(format!("fold {fi} fold_cols must have {e} train and {e} validation columns"));
+            }
+            if ctr.iter().any(|c| c.len() != tr.len()) || cva.iter().any(|c| c.len() != va.len()) {
+                return bad(format!("fold {fi} fold_cols lengths must match its training and validation rows"));
+            }
+        }
+    }
+    if let Some(fi_init) = opts.fold_init {
+        if task != Task::Regression || opts.init.is_none() {
+            return bad("fold_init requires Task::Regression and init".into());
+        }
+        if fi_init.len() != folds.len() {
+            return Err(VgbtError::DimensionMismatch { context: "fold_init", expected: folds.len(), got: fi_init.len() });
+        }
+        for (fi, ((tr, va), (itr, iva))) in folds.iter().zip(fi_init).enumerate() {
+            if itr.len() != tr.len() || iva.len() != va.len() {
+                return bad(format!("fold {fi} fold_init lengths must match its training and validation rows"));
+            }
+            if itr.iter().chain(iva).any(|v| !v.is_finite()) {
+                return bad(format!("fold {fi} fold_init must be finite"));
+            }
+        }
+    }
+    Ok(e)
 }
 
 fn validate_predict_inputs(x: &[&[f64]], expected_k: usize) -> Result<usize, VgbtError> {
@@ -3714,6 +3778,8 @@ impl AutoModel {
         (&owned_folds, false)
     };
     let oof_covered = validate_fit_options(n, &opts, folds, custom_folds)?;
+    let n_fold_cols = validate_fold_inputs(k, is_cat, &opts, folds, custom_folds, cfg.task)?;
+    let y_raw = y_tr;
     let _y_resid_storage: Vec<f64>;
     let y_tr: &[f64] = if let Some(init) = opts.init {
         if cfg.task != Task::Regression {
@@ -3739,6 +3805,34 @@ impl AutoModel {
         &_y_resid_storage
     } else {
         y_tr
+    };
+    // Targets the OOF predictions are scored against: `y_tr`, or `y - init_va` of each row's fold.
+    let _y_val_storage: Vec<f64>;
+    let y_val: &[f64] = if let Some(fi_init) = opts.fold_init {
+        let mut v = y_tr.to_vec();
+        for ((_, va), (_, iva)) in folds.iter().zip(fi_init) {
+            for (&i, &b) in va.iter().zip(iva) {
+                v[i] = y_raw[i] - b;
+            }
+        }
+        _y_val_storage = v;
+        &_y_val_storage
+    } else {
+        y_tr
+    };
+    // Fold `fi`'s feature columns and training target, with `fold_cols` and `fold_init` applied.
+    let fold_x = |fi: usize, idx: &[usize], va: bool| -> Vec<Vec<f64>> {
+        let mut cols = slice_cols(&x_tr[..k - n_fold_cols], idx);
+        if let Some(fc) = opts.fold_cols {
+            cols.extend_from_slice(if va { &fc[fi].1 } else { &fc[fi].0 });
+        }
+        cols
+    };
+    let fold_y_tr = |fi: usize, tr_idx: &[usize]| -> Vec<f64> {
+        match opts.fold_init {
+            Some(fi_init) => tr_idx.iter().zip(&fi_init[fi].0).map(|(&i, &b)| y_raw[i] - b).collect(),
+            None => slice_vec(y_tr, tr_idx),
+        }
     };
 
     let t_start = Instant::now();
@@ -3804,9 +3898,9 @@ impl AutoModel {
         let h_delta = resolved_huber_delta.unwrap_or(1.0);
         let run_pre_f0 = |fi: usize, (tr_idx, va_idx): &(Vec<usize>, Vec<usize>), _: Option<Instant>| {
             crate::with_inner_seq(fold_inner_seq, || {
-                let x_f_tr = slice_cols(x_tr, tr_idx);
-                let x_f_va = slice_cols(x_tr, va_idx);
-                let y_f_tr = slice_vec(y_tr, tr_idx);
+                let x_f_tr = fold_x(fi, tr_idx, false);
+                let x_f_va = fold_x(fi, va_idx, true);
+                let y_f_tr = fold_y_tr(fi, tr_idx);
                 let g_f_tr: Option<Vec<u64>> = opts.groups.map(|g| tr_idx.iter().map(|&i| g[i]).collect());
                 let w_f_tr: Option<Vec<f64>> = opts.sample_weight.map(|sw| slice_vec(sw, tr_idx));
                 let f_seed = cfg.seed.wrapping_add(99 + fi as u64 * 17);
@@ -3844,7 +3938,7 @@ impl AutoModel {
             if oof_covered[i] {
                 let wi = opts.sample_weight.map_or(1.0, |sw| sw[i].max(0.0));
                 w_tot += wi;
-                wy += wi * y_tr[i];
+                wy += wi * y_val[i];
             }
         }
         let w_tot = w_tot.max(1e-12);
@@ -3853,7 +3947,7 @@ impl AutoModel {
         for i in 0..n {
             if oof_covered[i] {
                 let wi = opts.sample_weight.map_or(1.0, |sw| sw[i].max(0.0));
-                var_y += wi * (y_tr[i] - y_bar).powi(2);
+                var_y += wi * (y_val[i] - y_bar).powi(2);
             }
         }
         let mut r2_l2 = 0.0f64;
@@ -3863,7 +3957,7 @@ impl AutoModel {
                 if let Some((_, _, pv)) = rg_l2 {
                     for (pos, &ri) in va_idx.iter().enumerate() {
                         let wi = opts.sample_weight.map_or(1.0, |sw| sw[ri].max(0.0));
-                        mse_l2 += wi * (y_tr[ri] - pv[pos]).powi(2);
+                        mse_l2 += wi * (y_val[ri] - pv[pos]).powi(2);
                     }
                 }
             }
@@ -3871,7 +3965,7 @@ impl AutoModel {
         }
         let mut ph_sk = 0.0f64;
         if probe_huber {
-            let y_cov: Vec<f64> = (0..n).filter(|&i| oof_covered[i]).map(|i| y_tr[i]).collect();
+            let y_cov: Vec<f64> = (0..n).filter(|&i| oof_covered[i]).map(|i| y_val[i]).collect();
             let w_cov: Option<Vec<f64>> = opts
                 .sample_weight
                 .map(|sw| (0..n).filter(|&i| oof_covered[i]).map(|i| sw[i]).collect());
@@ -3883,14 +3977,14 @@ impl AutoModel {
                 if let Some((_, _, pv)) = rg_hb {
                     for (pos, &ri) in va_idx.iter().enumerate() {
                         let wi = opts.sample_weight.map_or(1.0, |sw| sw[ri].max(0.0));
-                        ph0 += wi * pseudo_huber_val(loc0 - y_tr[ri], h_delta);
-                        ph1 += wi * pseudo_huber_val(pv[pos] - y_tr[ri], h_delta);
+                        ph0 += wi * pseudo_huber_val(loc0 - y_val[ri], h_delta);
+                        ph1 += wi * pseudo_huber_val(pv[pos] - y_val[ri], h_delta);
                     }
                 }
                 if let Some((_, _, pv)) = rg_l2 {
                     for (pos, &ri) in va_idx.iter().enumerate() {
                         let wi = opts.sample_weight.map_or(1.0, |sw| sw[ri].max(0.0));
-                        ph_l2 += wi * pseudo_huber_val(pv[pos] - y_tr[ri], h_delta);
+                        ph_l2 += wi * pseudo_huber_val(pv[pos] - y_val[ri], h_delta);
                     }
                 }
             }
@@ -4205,10 +4299,10 @@ impl AutoModel {
         // Stage A: fit folds' smoothers, binners, and base chains once.
         let run_staged = |fi: usize, ((tr_idx, va_idx), pre_f0): (&(Vec<usize>, Vec<usize>), &mut PreF0), deadline: Option<Instant>| {
             crate::with_inner_seq(fold_inner_seq, || {
-                let x_f_tr0 = slice_cols(x_tr, tr_idx);
-                let x_f_va0 = slice_cols(x_tr, va_idx);
-                let y_f_tr = slice_vec(y_tr, tr_idx);
-                let y_f_va = slice_vec(y_tr, va_idx);
+                let x_f_tr0 = fold_x(fi, tr_idx, false);
+                let x_f_va0 = fold_x(fi, va_idx, true);
+                let y_f_tr = fold_y_tr(fi, tr_idx);
+                let y_f_va = slice_vec(y_val, va_idx);
                 let g_f_tr: Option<Vec<u64>> = opts.groups.map(|g| tr_idx.iter().map(|&i| g[i]).collect());
                 let w_f_tr: Option<Vec<f64>> = opts.sample_weight.map(|sw| slice_vec(sw, tr_idx));
                 let w_f_va: Option<Vec<f64>> = opts.sample_weight.map(|sw| slice_vec(sw, va_idx));
@@ -4325,8 +4419,8 @@ impl AutoModel {
             for &ri in &fo.va_idx {
                 let wi = opts.sample_weight.map_or(1.0, |sw| sw[ri].max(0.0));
                 ws_cov += wi;
-                wy_cov += wi * y_tr[ri];
-                y_cov.push(y_tr[ri]);
+                wy_cov += wi * y_val[ri];
+                y_cov.push(y_val[ri]);
                 w_cov.push(wi);
             }
         }
@@ -4348,7 +4442,7 @@ impl AutoModel {
                 let pv = &fo.p_vas[ci];
                 for (pos, &ri) in fo.va_idx.iter().enumerate() {
                     let wi = opts.sample_weight.map_or(1.0, |sw| sw[ri].max(0.0));
-                    let d = pv[pos] - y_tr[ri];
+                    let d = pv[pos] - y_val[ri];
                     mse1 += wi * d * d;
                     ph1 += wi * pseudo_huber_val(d, hd_eval);
                 }
@@ -4432,10 +4526,10 @@ impl AutoModel {
     } else {
         let run_fold = |fi: usize, ((tr_idx, va_idx), pre_f0): (&(Vec<usize>, Vec<usize>), &mut PreF0), deadline: Option<Instant>| {
             crate::with_inner_seq(fold_inner_seq, || {
-                let x_f_tr0 = slice_cols(x_tr, tr_idx);
-                let x_f_va0 = slice_cols(x_tr, va_idx);
-                let y_f_tr = slice_vec(y_tr, tr_idx);
-                let y_f_va = slice_vec(y_tr, va_idx);
+                let x_f_tr0 = fold_x(fi, tr_idx, false);
+                let x_f_va0 = fold_x(fi, va_idx, true);
+                let y_f_tr = fold_y_tr(fi, tr_idx);
+                let y_f_va = slice_vec(y_val, va_idx);
                 let g_f_tr: Option<Vec<u64>> = opts.groups.map(|g| tr_idx.iter().map(|&i| g[i]).collect());
                 let w_f_tr: Option<Vec<f64>> = opts.sample_weight.map(|sw| slice_vec(sw, tr_idx));
                 let w_f_va: Option<Vec<f64>> = opts.sample_weight.map(|sw| slice_vec(sw, va_idx));
@@ -4721,7 +4815,7 @@ impl AutoModel {
             if oof_covered[i] {
                 let wi = opts.sample_weight.map_or(1.0, |sw| sw[i].max(0.0));
                 w_cov_tot += wi;
-                wy_cov += wi * y_tr[i];
+                wy_cov += wi * y_val[i];
             }
         }
         let w_cov_tot = w_cov_tot.max(1e-12);
@@ -4730,7 +4824,7 @@ impl AutoModel {
         for i in 0..n {
             if oof_covered[i] {
                 let wi = opts.sample_weight.map_or(1.0, |sw| sw[i].max(0.0));
-                l2_num += wi * 0.5 * (y_tr[i] - y_mean).powi(2);
+                l2_num += wi * 0.5 * (y_val[i] - y_mean).powi(2);
             }
         }
         let l2_null = l2_num / w_cov_tot;
@@ -4753,14 +4847,15 @@ impl AutoModel {
         if r_caps.iter().any(Option::is_some) {
             let specs_ref = &specs;
             let r_caps_ref = &r_caps;
-            fold_outs.par_iter_mut().for_each(|(va_idx, _, ote, binner, gam, ridge, hridge, _, _, models, p_vas)| {
+            debug_assert_eq!(fold_outs.len(), folds.len());
+            fold_outs.par_iter_mut().enumerate().for_each(|(fi, (va_idx, _, ote, binner, gam, ridge, hridge, _, _, models, p_vas))| {
                 let any_fold_trunc = (0..m_cnt).any(|ci| {
                     r_caps_ref[ci].is_some_and(|cap| models[ci].1.base.trees.len() > cap)
                 });
                 if !any_fold_trunc {
                     return;
                 }
-                let x_va = slice_cols(x_tr, va_idx);
+                let x_va = fold_x(fi, va_idx, true);
                 let x_va_slices: Vec<&[f64]> = x_va.iter().map(Vec::as_slice).collect();
                 let x_va_cows;
                 let x_va_slices_owned: Vec<&[f64]>;
@@ -4811,9 +4906,9 @@ impl AutoModel {
     let full_coverage = covered_idx.len() == n;
     let y_cov_owned;
     let y_eval: &[f64] = if full_coverage {
-        y_tr
+        y_val
     } else {
-        y_cov_owned = covered_idx.iter().map(|&i| y_tr[i]).collect::<Vec<f64>>();
+        y_cov_owned = covered_idx.iter().map(|&i| y_val[i]).collect::<Vec<f64>>();
         &y_cov_owned
     };
     let w_cov_owned;
@@ -7141,5 +7236,116 @@ mod tests {
         let summary = out.model.fit_summary();
         assert!(summary.full_refit_discarded, "expired deadline must preserve CV fold ensemble");
         assert_eq!(out.model.folds.len(), 3);
+    }
+
+    fn fold_slices(cols: &[Vec<f64>], folds: &[(Vec<usize>, Vec<usize>)]) -> Vec<(Vec<Vec<f64>>, Vec<Vec<f64>>)> {
+        folds
+            .iter()
+            .map(|(tr, va)| {
+                let pick = |idx: &[usize]| cols.iter().map(|c| idx.iter().map(|&i| c[i]).collect()).collect();
+                (pick(tr), pick(va))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn fold_cols_and_fold_init_equal_to_global_values_change_nothing() {
+        let mut rng = Rng::new(901);
+        let n = 300usize;
+        let x0: Vec<f64> = (0..n).map(|_| normal(&mut rng)).collect();
+        let x1: Vec<f64> = (0..n).map(|_| normal(&mut rng)).collect();
+        let init: Vec<f64> = x0.iter().map(|&a| 2.0 * a).collect();
+        let y: Vec<f64> = (0..n).map(|i| init[i] + x1[i].sin() + 0.1 * normal(&mut rng)).collect();
+        let mut cfg = AutoConfig::regression(AutoMode::Fast);
+        cfg.n_folds = 4;
+        let folds = make_folds(&y, 4, Task::Regression, 3);
+        let x = vec![x0, x1];
+        let fold_cols = fold_slices(&x[1..], &folds);
+        let fold_init = fold_slices(&[init.clone()], &folds)
+            .into_iter()
+            .map(|(mut tr, mut va)| (tr.remove(0), va.remove(0)))
+            .collect::<Vec<_>>();
+        let base = AutoFitOptions { folds: Some(&folds), init: Some(&init), ..Default::default() };
+        let plain = AutoModel::fit_with(&x, &[false, false], &y, base, &cfg).unwrap();
+        let per_fold = AutoModel::fit_with(
+            &x,
+            &[false, false],
+            &y,
+            AutoFitOptions { fold_cols: Some(&fold_cols), fold_init: Some(&fold_init), ..base },
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(plain.oof, per_fold.oof);
+        assert_eq!(plain.model.predict(&x).unwrap(), per_fold.model.predict(&x).unwrap());
+    }
+
+    #[test]
+    fn fold_cols_stop_out_of_fold_feature_leak_and_keep_predict_layout() {
+        // Pure-noise target with a leave-one-out target mean as a stacked column: computed on all rows it
+        // encodes each row's own y, and trees decode it on validation rows. Per fold, training rows get the
+        // leave-one-out mean of that fold's training rows and validation rows get their plain mean.
+        let mut rng = Rng::new(902);
+        let n = 400usize;
+        let noise: Vec<Vec<f64>> = (0..3).map(|_| (0..n).map(|_| normal(&mut rng)).collect()).collect();
+        let y: Vec<f64> = (0..n).map(|_| normal(&mut rng)).collect();
+        let total: f64 = y.iter().sum();
+        let leaky: Vec<f64> = y.iter().map(|&v| (total - v) / (n - 1) as f64).collect();
+        let folds = make_folds(&y, 4, Task::Regression, 5);
+        let honest: Vec<(Vec<Vec<f64>>, Vec<Vec<f64>>)> = folds
+            .iter()
+            .map(|(tr, va)| {
+                let s: f64 = tr.iter().map(|&i| y[i]).sum();
+                let m = tr.len() as f64;
+                (vec![tr.iter().map(|&i| (s - y[i]) / (m - 1.0)).collect()], vec![vec![s / m; va.len()]])
+            })
+            .collect();
+        let mut x = noise.clone();
+        x.push(leaky);
+        let mut cfg = AutoConfig::regression(AutoMode::Fast);
+        cfg.n_folds = 4;
+        let is_cat = [false; 4];
+        let oof_mse = |oof: &[f64]| oof.iter().zip(&y).map(|(p, t)| (p - t).powi(2)).sum::<f64>() / n as f64;
+        let var_y = {
+            let m = total / n as f64;
+            y.iter().map(|v| (v - m).powi(2)).sum::<f64>() / n as f64
+        };
+        let opts = AutoFitOptions { folds: Some(&folds), ..Default::default() };
+        let leaked = AutoModel::fit_with(&x, &is_cat, &y, opts, &cfg).unwrap();
+        assert!(oof_mse(&leaked.oof) < 0.5 * var_y, "global stacked column should leak: {:.3}", oof_mse(&leaked.oof));
+        let clean = AutoModel::fit_with(&x, &is_cat, &y, AutoFitOptions { fold_cols: Some(&honest), ..opts }, &cfg).unwrap();
+        assert!(oof_mse(&clean.oof) > 0.95 * var_y, "per-fold column leaked: {:.3} vs var {:.3}", oof_mse(&clean.oof), var_y);
+        assert_eq!(clean.model.predict(&x).unwrap().len(), n);
+        assert!(clean.model.predict(&x[..3]).is_err(), "predict must take the full-model column too");
+    }
+
+    #[test]
+    fn fold_init_sets_the_oof_target_per_fold_and_is_validated() {
+        let mut rng = Rng::new(903);
+        let n = 300usize;
+        let x0: Vec<f64> = (0..n).map(|_| normal(&mut rng)).collect();
+        let init: Vec<f64> = x0.iter().map(|&a| 2.0 * a).collect();
+        let y: Vec<f64> = (0..n).map(|i| init[i] + 0.1 * normal(&mut rng)).collect();
+        let folds = make_folds(&y, 4, Task::Regression, 7);
+        let mut cfg = AutoConfig::regression(AutoMode::Fast);
+        cfg.n_folds = 4;
+        let x = vec![x0];
+        // Validation bases shifted by 5: OOF residual predictions stay near 0, so they miss the target by 5.
+        let shifted: Vec<(Vec<f64>, Vec<f64>)> = folds
+            .iter()
+            .map(|(tr, va)| (tr.iter().map(|&i| init[i]).collect(), va.iter().map(|&i| init[i] + 5.0).collect()))
+            .collect();
+        let opts = AutoFitOptions { folds: Some(&folds), init: Some(&init), fold_init: Some(&shifted), ..Default::default() };
+        let out = AutoModel::fit_with(&x, &[false], &y, opts, &cfg).unwrap();
+        assert!(out.oof.iter().all(|p| p.abs() < 0.5), "OOF residuals should stay near 0");
+        assert!((out.model.oof_error - 5.0).abs() < 0.5, "oof_error must score against y - init_va: {}", out.model.oof_error);
+
+        let bad = |o: AutoFitOptions<'_>| AutoModel::fit_with(&x, &[false], &y, o, &cfg).is_err();
+        assert!(bad(AutoFitOptions { init: Some(&init), fold_init: Some(&shifted), ..Default::default() }), "needs custom folds");
+        assert!(bad(AutoFitOptions { folds: Some(&folds), fold_init: Some(&shifted), ..Default::default() }), "needs init");
+        assert!(bad(AutoFitOptions { fold_init: Some(&shifted[..3]), ..opts }), "one pair per fold");
+        let short = vec![(vec![0.0], vec![0.0]); 4];
+        assert!(bad(AutoFitOptions { fold_init: Some(&short), ..opts }), "lengths must match the fold");
+        let cols = vec![(vec![vec![0.0; 2]], vec![vec![0.0; 2]]); 4];
+        assert!(bad(AutoFitOptions { fold_cols: Some(&cols), ..opts }), "fold_cols lengths must match the fold");
     }
 }
